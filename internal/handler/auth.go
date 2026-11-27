@@ -740,6 +740,7 @@ func (a *App) sendEmailVerification(username, email string) error {
 	token := hex.EncodeToString(tokBytes)
 	verifyURL, err := publicLink(a.Cfg.JWTIssuer, "verify-email", token)
 	if err != nil {
+		log.Printf("verification link: %v", err)
 		return err
 	}
 	expiresAt := time.Now().Add(24 * time.Hour).UnixMilli()

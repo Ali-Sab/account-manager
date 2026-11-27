@@ -12,7 +12,7 @@ const spaBase = "/accounts/"
 // of issuer (JWT_ISSUER). The path of issuer is not used.
 func publicLink(issuer, param, value string) (string, error) {
 	u, err := url.Parse(issuer)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
 		return "", errors.New("JWT_ISSUER must be an http or https URL with a host")
 	}
 	q := url.Values{}

@@ -40,6 +40,7 @@ func TestPublicLink(t *testing.T) {
 		{name: "path only", issuer: "/accounts", param: "reset", value: "abc123", wantErr: true},
 		{name: "other scheme", issuer: "ftp://host/accounts", param: "reset", value: "abc123", wantErr: true},
 		{name: "no host", issuer: "https://", param: "reset", value: "abc123", wantErr: true},
+		{name: "port without host", issuer: "https://:443", param: "reset", value: "abc123", wantErr: true},
 		{name: "user info", issuer: "https://user:pw@host/accounts", param: "reset", value: "abc123", wantErr: true},
 		{name: "unparsable", issuer: "http://host:bad port", param: "reset", value: "abc123", wantErr: true},
 	}
@@ -60,14 +61,14 @@ func TestPublicLink(t *testing.T) {
 	}
 }
 
-var otherForwardedHeaders = map[string]string{
+var extraForwardedHeaders = map[string]string{
 	"X-Forwarded-Host":  "other.example",
 	"X-Forwarded-Proto": "https",
 }
 
 func authHeaders(token string) map[string]string {
 	h := map[string]string{"Authorization": "Bearer " + token}
-	for k, v := range otherForwardedHeaders {
+	for k, v := range extraForwardedHeaders {
 		h[k] = v
 	}
 	return h
@@ -197,7 +198,7 @@ func TestForgotPassword_LinkUsesIssuer(t *testing.T) {
 
 	w := doRequest(t, router, http.MethodPost, "/api/auth/forgot-password",
 		jsonBody(t, map[string]string{"email": "alice@example.com"}),
-		nil, otherForwardedHeaders)
+		nil, extraForwardedHeaders)
 	if w.Code != http.StatusOK {
 		t.Fatalf("want 200, got %d: %s", w.Code, w.Body.String())
 	}
@@ -284,7 +285,7 @@ func TestUpdateEmail_BadIssuer(t *testing.T) {
 
 	w := doRequest(t, router, http.MethodPut, "/api/auth/email",
 		jsonBody(t, map[string]string{"email": "alice@example.com"}),
-		nil, map[string]string{"Authorization": "Bearer " + accessToken})
+		nil, authHeaders(accessToken))
 	if w.Code != http.StatusInternalServerError {
 		t.Errorf("want 500, got %d: %s", w.Code, w.Body.String())
 	}
