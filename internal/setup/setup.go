@@ -23,11 +23,12 @@ type ClientURIs struct {
 //  1. Generate RSA keypair if absent
 //  2. DB migrations (handled by db.Open)
 //  3. Seed well-known OAuth clients if absent (claude-mcp, gamebacklog-web,
-//     service-manager, chore-chart, claude-portal, pi-health); re-sync
+//     service-manager, chore-chart, claude-portal, pi-health, cloud-backup,
+//     cloud-backup-device); re-sync
 //     redirect and backchannel URIs on existing ones.
 //
 // Returns a loaded KeyPair and prints newly generated credentials to stdout.
-func EnsureInitialized(dataDir string, gamebacklog, serviceManager, choreChart, claudePortal, piHealth ClientURIs, sqlDB *sql.DB) (*keys.KeyPair, error) {
+func EnsureInitialized(dataDir string, gamebacklog, serviceManager, choreChart, claudePortal, piHealth, cloudBackup ClientURIs, sqlDB *sql.DB) (*keys.KeyPair, error) {
 	// 1. RSA keys
 	kp, isNew, err := ensureKeys(dataDir)
 	if err != nil {
@@ -96,6 +97,24 @@ func EnsureInitialized(dataDir string, gamebacklog, serviceManager, choreChart, 
 		fmt.Println("[setup] Pi Health OAuth client created")
 	} else {
 		fmt.Println("[setup] Pi Health OAuth client already exists, skipping")
+	}
+
+	if nc, err := seedCloudBackupClient(sqlDB, cloudBackup); err != nil {
+		return nil, fmt.Errorf("seeding cloud-backup client: %w", err)
+	} else if nc != nil {
+		newCreds = append(newCreds, *nc)
+		fmt.Println("[setup] Cloud Backup web OAuth client created")
+	} else {
+		fmt.Println("[setup] Cloud Backup web OAuth client already exists, skipping")
+	}
+
+	if nc, err := seedCloudBackupDeviceClient(sqlDB, cloudBackup); err != nil {
+		return nil, fmt.Errorf("seeding cloud-backup device client: %w", err)
+	} else if nc != nil {
+		newCreds = append(newCreds, *nc)
+		fmt.Println("[setup] Cloud Backup device OAuth client created")
+	} else {
+		fmt.Println("[setup] Cloud Backup device OAuth client already exists, skipping")
 	}
 
 	if len(newCreds) > 0 {
@@ -309,6 +328,75 @@ func seedPiHealthClient(sqlDB *sql.DB, uris ClientURIs) (*newCred, error) {
 	return &newCred{
 		label:        "Pi Health web client (copy these into homelab-infra env/pi-health.env)",
 		clientID:     "pi-health",
+		clientSecret: secret,
+	}, nil
+}
+
+// seedCloudBackupClient seeds the cloud-backup web client. The device client
+// shares its redirect URI (cloud-backup has a single /backup/oauth/callback
+// route for web and device flows) and its back-channel endpoint.
+func seedCloudBackupClient(sqlDB *sql.DB, uris ClientURIs) (*newCred, error) {
+	if uris.RedirectURI == "" {
+		uris.RedirectURI = "http://localhost:8085/backup/oauth/callback"
+	}
+	existing, err := db.GetOAuthClient(sqlDB, "cloud-backup")
+	if err != nil {
+		return nil, err
+	}
+	if existing != nil {
+		return applyClientURIs(sqlDB, existing, uris)
+	}
+	secret, err := randomHex(32)
+	if err != nil {
+		return nil, err
+	}
+	if err := db.UpsertOAuthClient(sqlDB, &db.OAuthClient{
+		ClientID:             "cloud-backup",
+		ClientSecretHash:     sha256Hex(secret),
+		ClientSecret:         secret,
+		RedirectURIs:         []string{uris.RedirectURI},
+		Name:                 "Cloud Backup",
+		Audience:             "cloud-backup",
+		BackchannelLogoutURI: uris.BackchannelURI,
+	}); err != nil {
+		return nil, err
+	}
+	return &newCred{
+		label:        "Cloud Backup web client (copy these into homelab-infra env/cloud-backup-server.env as OAUTH_CLIENT_SECRET)",
+		clientID:     "cloud-backup",
+		clientSecret: secret,
+	}, nil
+}
+
+func seedCloudBackupDeviceClient(sqlDB *sql.DB, uris ClientURIs) (*newCred, error) {
+	if uris.RedirectURI == "" {
+		uris.RedirectURI = "http://localhost:8085/backup/oauth/callback"
+	}
+	existing, err := db.GetOAuthClient(sqlDB, "cloud-backup-device")
+	if err != nil {
+		return nil, err
+	}
+	if existing != nil {
+		return applyClientURIs(sqlDB, existing, uris)
+	}
+	secret, err := randomHex(32)
+	if err != nil {
+		return nil, err
+	}
+	if err := db.UpsertOAuthClient(sqlDB, &db.OAuthClient{
+		ClientID:             "cloud-backup-device",
+		ClientSecretHash:     sha256Hex(secret),
+		ClientSecret:         secret,
+		RedirectURIs:         []string{uris.RedirectURI},
+		Name:                 "Cloud Backup (desktop)",
+		Audience:             "cloud-backup",
+		BackchannelLogoutURI: uris.BackchannelURI,
+	}); err != nil {
+		return nil, err
+	}
+	return &newCred{
+		label:        "Cloud Backup device client (copy these into homelab-infra env/cloud-backup-server.env as OAUTH_DEVICE_CLIENT_SECRET)",
+		clientID:     "cloud-backup-device",
 		clientSecret: secret,
 	}, nil
 }

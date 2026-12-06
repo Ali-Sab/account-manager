@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/golang-jwt/jwt/v5"
 )
 
 func testKeyPair(t *testing.T) (*rsa.PrivateKey, *rsa.PublicKey) {
@@ -181,5 +183,106 @@ func TestSignAccessToken_NotAdminOmitsClaim(t *testing.T) {
 	}
 	if claims.Admin || claims.Subject != "bob" {
 		t.Errorf("unexpected claims: admin=%v sub=%s", claims.Admin, claims.Subject)
+	}
+}
+
+// parseVerified decodes and verifies a token's claims with pub.
+func parseVerified(t *testing.T, pub *rsa.PublicKey, token string) jwt.MapClaims {
+	t.Helper()
+	claims := jwt.MapClaims{}
+	if _, err := jwt.ParseWithClaims(token, claims, func(*jwt.Token) (any, error) {
+		return pub, nil
+	}); err != nil {
+		t.Fatalf("parse token: %v", err)
+	}
+	return claims
+}
+
+func TestSignOAuthAccessToken_UID(t *testing.T) {
+	priv, pub := testKeyPair(t)
+	issuer := "http://localhost:3001"
+
+	token, err := SignOAuthAccessToken(priv, issuer, "alice", "cloud-backup", true, 42, time.Hour)
+	if err != nil {
+		t.Fatalf("SignOAuthAccessToken: %v", err)
+	}
+	claims := parseVerified(t, pub, token)
+	if got := claims["uid"]; got != float64(42) {
+		t.Errorf("uid = %v, want 42", got)
+	}
+	if got := claims["admin"]; got != true {
+		t.Errorf("admin = %v, want true", got)
+	}
+	if got := claims["sub"]; got != "alice" {
+		t.Errorf("sub = %v, want alice", got)
+	}
+	aud, ok := claims["aud"].([]any)
+	if !ok || len(aud) != 1 || aud[0] != "cloud-backup" {
+		t.Errorf("aud = %v, want [cloud-backup]", claims["aud"])
+	}
+}
+
+func TestSignOAuthAccessToken_ZeroUIDOmitted(t *testing.T) {
+	priv, _ := testKeyPair(t)
+
+	token, err := SignOAuthAccessToken(priv, "http://localhost:3001", "alice", "cloud-backup", false, 0, time.Hour)
+	if err != nil {
+		t.Fatalf("SignOAuthAccessToken: %v", err)
+	}
+	if _, ok := payloadMap(t, token)["uid"]; ok {
+		t.Error("uid=0 must omit the uid claim")
+	}
+}
+
+func TestSignAccessToken_NoUIDClaim(t *testing.T) {
+	priv, _ := testKeyPair(t)
+
+	token, err := SignAccessToken(priv, "http://localhost:3001", "alice", "account-manager", true, time.Hour)
+	if err != nil {
+		t.Fatalf("SignAccessToken: %v", err)
+	}
+	if _, ok := payloadMap(t, token)["uid"]; ok {
+		t.Error("SignAccessToken must not emit a uid claim")
+	}
+}
+
+func TestSignLogoutToken_Reason(t *testing.T) {
+	priv, pub := testKeyPair(t)
+	issuer := "http://localhost:3001"
+
+	token, err := SignLogoutToken(priv, issuer, "alice", "password_changed")
+	if err != nil {
+		t.Fatalf("SignLogoutToken: %v", err)
+	}
+	claims := parseVerified(t, pub, token)
+	if got := claims["reason"]; got != "password_changed" {
+		t.Errorf("reason = %v, want password_changed", got)
+	}
+	if _, ok := claims["events"]; !ok {
+		t.Error("logout token must carry the events claim")
+	}
+	iat, ok1 := claims["iat"].(float64)
+	exp, ok2 := claims["exp"].(float64)
+	if !ok1 || !ok2 {
+		t.Fatalf("missing iat/exp: %v %v", claims["iat"], claims["exp"])
+	}
+	if exp-iat != 300 {
+		t.Errorf("logout token lifetime = %v, want 300s", exp-iat)
+	}
+}
+
+func TestSignLogoutToken_EmptyReasonOmitted(t *testing.T) {
+	priv, pub := testKeyPair(t)
+
+	token, err := SignLogoutToken(priv, "http://localhost:3001", "alice", "")
+	if err != nil {
+		t.Fatalf("SignLogoutToken: %v", err)
+	}
+	claims := parseVerified(t, pub, token)
+	if _, ok := claims["reason"]; ok {
+		t.Error("empty reason must omit the reason claim")
+	}
+	if _, ok := claims["events"]; !ok {
+		t.Error("logout token must carry the events claim")
 	}
 }

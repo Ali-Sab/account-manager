@@ -61,14 +61,22 @@ func (a *App) AdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, "Cannot delete your own account")
 		return
 	}
+	if err := a.revokeCloudBackup(target, reasonAccountDeleted); err != nil {
+		jsonErr(w, http.StatusInternalServerError, "Failed to delete user")
+		return
+	}
 	if err := db.DeleteUser(a.DB, target); err != nil {
 		jsonErr(w, http.StatusInternalServerError, "Failed to delete user")
 		return
 	}
 	_ = db.DeleteRefreshTokensByUser(a.DB, target)
 	_ = db.DeleteAllPasskeysByUser(a.DB, target)
-	_ = db.DeleteOAuthRefreshTokensByUser(a.DB, target)
-	_ = db.DeleteOAuthAuthCodesByUser(a.DB, target)
+	if err := db.DeleteOAuthRefreshTokensByUser(a.DB, target); err != nil {
+		log.Printf("warn: second-pass oauth refresh token delete for %s: %v", target, err)
+	}
+	if err := db.DeleteOAuthAuthCodesByUser(a.DB, target); err != nil {
+		log.Printf("warn: second-pass oauth auth code delete for %s: %v", target, err)
+	}
 	_ = db.DeletePasswordResetTokensByUser(a.DB, target)
 	_ = db.DeleteEmailVerificationsByUser(a.DB, target)
 	jsonOK(w, map[string]bool{"ok": true})

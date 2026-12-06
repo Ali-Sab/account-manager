@@ -146,9 +146,12 @@ Tokens are RS256 JWTs signed with `DATA_DIR/keys/private.pem`.
 | `chore-chart` | chore-chart | 1 h | chore-chart |
 | `claude-portal` | claude-portal | 1 h | claude-portal |
 | `pi-health` | pi-health | 1 h | pi-health |
+| `cloud-backup` | cloud-backup web + desktop | 1 h | cloud-backup-server |
 | `mcp` | Claude.ai via MCP connector | 30 d | game-backlog MCP server |
 
-OAuth access tokens issued by `/token` to the admin user carry `"admin": true` on every audience; other users' tokens carry no `admin` claim. The flag is re-read on every refresh. Discovery lists `admin` in `claims_supported`.
+OAuth access tokens issued by `/token` to the admin user carry `"admin": true` on every audience; other users' tokens carry no `admin` claim. The flag is re-read on every refresh. Discovery lists `admin` and `uid` in `claims_supported`.
+
+OAuth access tokens also carry `uid` (`users.id`, never reused). Password change, password reset and account deletion revoke the auth codes and refresh tokens of both `cloud-backup` clients before the change and again after it, and send their back-channel logout with reason `password_changed`, `password_reset` or `account_deleted`. The change fails (HTTP 500) if the first revoke fails. A plain sign-out deletes every client's OAuth refresh tokens except `cloud-backup-device` and sends reason `logout`. `/token` returns 500 `server_error`, not `invalid_grant`, on database errors.
 
 The public key is exposed at `GET /.well-known/jwks.json`. Relying parties fetch it at startup or via the `ACCOUNT_MANAGER_PUBLIC_KEY` env var (PEM contents of `data/keys/public.pem`).
 

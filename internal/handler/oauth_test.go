@@ -52,7 +52,7 @@ func TestOAuthAuthorizationServer(t *testing.T) {
 	if !ok {
 		t.Fatalf("claims_supported missing or not an array: %v", resp["claims_supported"])
 	}
-	for _, want := range []string{"iss", "sub", "aud", "exp", "iat", "admin"} {
+	for _, want := range []string{"iss", "sub", "aud", "exp", "iat", "admin", "uid"} {
 		found := false
 		for _, c := range claimsSupported {
 			if c == want {
@@ -765,5 +765,151 @@ func TestTokenEndpoint_DeletedUserInvalidGrant(t *testing.T) {
 	}
 	if strings.Contains(body, "access_token") {
 		t.Errorf("response must not contain an access_token: %s", body)
+	}
+}
+
+// ─── OAuth access token uid claim and /token error handling ───────────────────
+
+// verifiedAccessPayload verifies a token with the app public key and returns its claims.
+func verifiedAccessPayload(t *testing.T, app *App, tok string) jwt.MapClaims {
+	t.Helper()
+	claims := jwt.MapClaims{}
+	if _, err := jwt.ParseWithClaims(tok, claims, func(*jwt.Token) (any, error) {
+		return app.Keys.Public, nil
+	}); err != nil {
+		t.Fatalf("verify access token: %v", err)
+	}
+	return claims
+}
+
+func TestTokenEndpoint_AuthCodeGrant_UIDClaim(t *testing.T) {
+	app := newTestApp(t)
+	seedAccount(t, app.DB)
+
+	code, body, tok := exchangeAuthCode(t, app, "alice")
+	if code != http.StatusOK {
+		t.Fatalf("token: want 200, got %d: %s", code, body)
+	}
+	user, err := db.GetUser(app.DB, "alice")
+	if err != nil || user == nil {
+		t.Fatalf("GetUser: %v %v", user, err)
+	}
+	if got := verifiedAccessPayload(t, app, tok)["uid"]; got != float64(user.ID) {
+		t.Errorf("uid = %v, want %d", got, user.ID)
+	}
+}
+
+func TestTokenEndpoint_RefreshGrant_UIDClaim(t *testing.T) {
+	app := newTestApp(t)
+	router := buildRouter(app)
+	clientID, clientSecret := seedOAuthClient(t, app)
+	seedAccount(t, app.DB)
+
+	user, err := db.GetUser(app.DB, "alice")
+	if err != nil || user == nil {
+		t.Fatalf("GetUser: %v %v", user, err)
+	}
+	rt := "uid-refresh-token"
+	h := sha256.Sum256([]byte(rt))
+	db.SaveOAuthRefreshToken(app.DB, hex.EncodeToString(h[:]), clientID, time.Now().Add(24*time.Hour).UnixMilli(), "alice") //nolint:errcheck
+
+	w := doRequest(t, router, http.MethodPost, "/token",
+		jsonBody(t, map[string]string{
+			"grant_type":    "refresh_token",
+			"refresh_token": rt,
+			"client_id":     clientID,
+			"client_secret": clientSecret,
+		}), nil, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("refresh: want 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		AccessToken string `json:"access_token"`
+	}
+	decodeJSON(t, w.Body, &resp)
+	if got := verifiedAccessPayload(t, app, resp.AccessToken)["uid"]; got != float64(user.ID) {
+		t.Errorf("uid = %v, want %d", got, user.ID)
+	}
+}
+
+func TestTokenEndpoint_Refresh_DBError(t *testing.T) {
+	app := newTestApp(t)
+	router := buildRouter(app)
+	clientID, clientSecret := seedOAuthClient(t, app)
+	seedAccount(t, app.DB)
+
+	if _, err := app.DB.Exec("DROP TABLE oauth_refresh_tokens"); err != nil {
+		t.Fatalf("drop table: %v", err)
+	}
+	w := doRequest(t, router, http.MethodPost, "/token",
+		jsonBody(t, map[string]string{
+			"grant_type":    "refresh_token",
+			"refresh_token": "anything",
+			"client_id":     clientID,
+			"client_secret": clientSecret,
+		}), nil, nil)
+	if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), "server_error") {
+		t.Errorf("want 500 server_error, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestTokenEndpoint_Refresh_SaveError(t *testing.T) {
+	app := newTestApp(t)
+	router := buildRouter(app)
+	clientID, clientSecret := seedOAuthClient(t, app)
+	seedAccount(t, app.DB)
+
+	rt := "save-error-token"
+	h := sha256.Sum256([]byte(rt))
+	db.SaveOAuthRefreshToken(app.DB, hex.EncodeToString(h[:]), clientID, time.Now().Add(24*time.Hour).UnixMilli(), "alice") //nolint:errcheck
+	if _, err := app.DB.Exec(`CREATE TRIGGER abort_refresh_insert BEFORE INSERT ON oauth_refresh_tokens
+		BEGIN SELECT RAISE(ABORT, 'refresh insert blocked'); END`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	w := doRequest(t, router, http.MethodPost, "/token",
+		jsonBody(t, map[string]string{
+			"grant_type":    "refresh_token",
+			"refresh_token": rt,
+			"client_id":     clientID,
+			"client_secret": clientSecret,
+		}), nil, nil)
+	if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), "server_error") {
+		t.Errorf("want 500 server_error, got %d: %s", w.Code, w.Body.String())
+	}
+	if oauthRefreshTokenExists(t, app, hex.EncodeToString(h[:])) {
+		t.Error("rotated old refresh token must stay deleted when the new token fails to save")
+	}
+	if strings.Contains(w.Body.String(), "access_token") {
+		t.Errorf("response must not contain an access_token: %s", w.Body.String())
+	}
+}
+
+func TestTokenEndpoint_AuthCode_SaveError(t *testing.T) {
+	app := newTestApp(t)
+	router := buildRouter(app)
+	clientID, clientSecret := seedOAuthClient(t, app)
+	seedAccount(t, app.DB)
+
+	verifier, challenge := buildPKCE()
+	code := "save-error-code"
+	db.SaveOAuthAuthCode(app.DB, code, clientID, "http://localhost:3000/cb", challenge, "S256",
+		time.Now().Add(5*time.Minute).UnixMilli(), "alice") //nolint:errcheck
+	if _, err := app.DB.Exec(`CREATE TRIGGER abort_refresh_insert BEFORE INSERT ON oauth_refresh_tokens
+		BEGIN SELECT RAISE(ABORT, 'refresh insert blocked'); END`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	w := doRequest(t, router, http.MethodPost, "/token",
+		jsonBody(t, map[string]string{
+			"grant_type":    "authorization_code",
+			"code":          code,
+			"redirect_uri":  "http://localhost:3000/cb",
+			"code_verifier": verifier,
+			"client_id":     clientID,
+			"client_secret": clientSecret,
+		}), nil, nil)
+	if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), "server_error") {
+		t.Errorf("want 500 server_error, got %d: %s", w.Code, w.Body.String())
 	}
 }

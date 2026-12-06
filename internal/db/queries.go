@@ -404,6 +404,44 @@ func DeleteOAuthAuthCodesByUser(db *sql.DB, username string) error {
 	return err
 }
 
+// DeleteOAuthRefreshTokensByUserExcludingClient deletes every client's refresh
+// tokens for username except excludeClientID. Plain sign-out keeps the
+// cloud-backup-device tokens so desktops keep backing up.
+func DeleteOAuthRefreshTokensByUserExcludingClient(db *sql.DB, username, excludeClientID string) error {
+	_, err := db.Exec("DELETE FROM oauth_refresh_tokens WHERE username = ? AND client_id != ?", username, excludeClientID)
+	return err
+}
+
+// DeleteOAuthClientRowsByUser deletes every clientID's OAuth auth codes (used
+// and unused) and refresh tokens for username, in ONE transaction: a
+// transient error cannot leave one client or one table half-deleted.
+func DeleteOAuthClientRowsByUser(db *sql.DB, username string, clientIDs []string) error {
+	if len(clientIDs) == 0 {
+		return nil
+	}
+	placeholders := "?"
+	for i := 1; i < len(clientIDs); i++ {
+		placeholders += ",?"
+	}
+	args := make([]any, 0, len(clientIDs)+1)
+	args = append(args, username)
+	for _, id := range clientIDs {
+		args = append(args, id)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if _, err := tx.Exec("DELETE FROM oauth_auth_codes WHERE username = ? AND client_id IN ("+placeholders+")", args...); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM oauth_refresh_tokens WHERE username = ? AND client_id IN ("+placeholders+")", args...); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // ─── WebAuthn sessions ────────────────────────────────────────────────────────
 
 func WriteWebAuthnSession(db *sql.DB, purpose, challenge string) error {

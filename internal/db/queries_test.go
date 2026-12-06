@@ -227,3 +227,132 @@ func TestWebAuthnChallenge_WriteReadClear(t *testing.T) {
 		t.Error("expected nil after clear")
 	}
 }
+
+// ─── OAuth revocation ─────────────────────────────────────────────────────────
+
+func countOAuthAuthCodes(t *testing.T, db *sql.DB, username, clientID string) int {
+	t.Helper()
+	var n int
+	if err := db.QueryRow("SELECT COUNT(*) FROM oauth_auth_codes WHERE username = ? AND client_id = ?", username, clientID).Scan(&n); err != nil {
+		t.Fatalf("count auth codes: %v", err)
+	}
+	return n
+}
+
+func countOAuthRefreshTokens(t *testing.T, db *sql.DB, username, clientID string) int {
+	t.Helper()
+	var n int
+	if err := db.QueryRow("SELECT COUNT(*) FROM oauth_refresh_tokens WHERE username = ? AND client_id = ?", username, clientID).Scan(&n); err != nil {
+		t.Fatalf("count refresh tokens: %v", err)
+	}
+	return n
+}
+
+func TestDeleteOAuthClientRowsByUser_DeletesBothClientsOnly(t *testing.T) {
+	db := openTestDB(t)
+	expires := time.Now().Add(time.Hour).UnixMilli()
+	for _, c := range []struct{ user, client, code, token string }{
+		{"alice", "cloud-backup", "a-web-code", "a-web-token"},
+		{"alice", "cloud-backup-device", "a-dev-code", "a-dev-token"},
+		{"alice", "gamebacklog-web", "a-gb-code", "a-gb-token"},
+		{"bob", "cloud-backup", "b-web-code", "b-web-token"},
+	} {
+		SaveOAuthAuthCode(db, c.code, c.client, "https://example.com/cb", "", "", expires, c.user) //nolint:errcheck
+		SaveOAuthRefreshToken(db, c.token, c.client, expires, c.user)                              //nolint:errcheck
+	}
+
+	if err := DeleteOAuthClientRowsByUser(db, "alice", []string{"cloud-backup", "cloud-backup-device"}); err != nil {
+		t.Fatalf("DeleteOAuthClientRowsByUser: %v", err)
+	}
+
+	for _, client := range []string{"cloud-backup", "cloud-backup-device"} {
+		if n := countOAuthAuthCodes(t, db, "alice", client); n != 0 {
+			t.Errorf("alice %s auth codes = %d, want 0", client, n)
+		}
+		if n := countOAuthRefreshTokens(t, db, "alice", client); n != 0 {
+			t.Errorf("alice %s refresh tokens = %d, want 0", client, n)
+		}
+	}
+	if n := countOAuthAuthCodes(t, db, "alice", "gamebacklog-web"); n != 1 {
+		t.Errorf("alice gamebacklog auth codes = %d, want 1", n)
+	}
+	if n := countOAuthRefreshTokens(t, db, "alice", "gamebacklog-web"); n != 1 {
+		t.Errorf("alice gamebacklog refresh tokens = %d, want 1", n)
+	}
+	if n := countOAuthRefreshTokens(t, db, "bob", "cloud-backup"); n != 1 {
+		t.Errorf("bob cloud-backup refresh tokens = %d, want 1 (other user untouched)", n)
+	}
+}
+
+func TestDeleteOAuthClientRowsByUser_RollsBackOnError(t *testing.T) {
+	db := openTestDB(t)
+	expires := time.Now().Add(time.Hour).UnixMilli()
+	for _, c := range []struct{ client, code, token string }{
+		{"cloud-backup", "web-code", "web-token"},
+		{"cloud-backup-device", "dev-code", "dev-token"},
+	} {
+		SaveOAuthAuthCode(db, c.code, c.client, "https://example.com/cb", "", "", expires, "alice") //nolint:errcheck
+		SaveOAuthRefreshToken(db, c.token, c.client, expires, "alice")                              //nolint:errcheck
+	}
+	if _, err := db.Exec(`CREATE TRIGGER abort_token_delete BEFORE DELETE ON oauth_refresh_tokens
+		BEGIN SELECT RAISE(ABORT, 'refresh delete blocked'); END`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	if err := DeleteOAuthClientRowsByUser(db, "alice", []string{"cloud-backup", "cloud-backup-device"}); err == nil {
+		t.Fatal("expected an error when the token delete aborts")
+	}
+
+	// The auth code delete ran before the failing token delete; the rollback
+	// must restore it, leaving nothing half-deleted.
+	for _, client := range []string{"cloud-backup", "cloud-backup-device"} {
+		if n := countOAuthAuthCodes(t, db, "alice", client); n != 1 {
+			t.Errorf("alice %s auth codes = %d, want 1 after rollback", client, n)
+		}
+		if n := countOAuthRefreshTokens(t, db, "alice", client); n != 1 {
+			t.Errorf("alice %s refresh tokens = %d, want 1 after rollback", client, n)
+		}
+	}
+}
+
+func TestDeleteOAuthClientRowsByUser_EmptyClientIDsNoOp(t *testing.T) {
+	db := openTestDB(t)
+	expires := time.Now().Add(time.Hour).UnixMilli()
+	SaveOAuthRefreshToken(db, "web-token", "cloud-backup", expires, "alice") //nolint:errcheck
+
+	if err := DeleteOAuthClientRowsByUser(db, "alice", nil); err != nil {
+		t.Fatalf("DeleteOAuthClientRowsByUser(nil): %v", err)
+	}
+	if n := countOAuthRefreshTokens(t, db, "alice", "cloud-backup"); n != 1 {
+		t.Errorf("refresh tokens = %d, want 1 (no-op)", n)
+	}
+}
+
+func TestDeleteOAuthRefreshTokensByUserExcludingClient(t *testing.T) {
+	db := openTestDB(t)
+	expires := time.Now().Add(time.Hour).UnixMilli()
+	for _, c := range []struct{ user, client, token string }{
+		{"alice", "cloud-backup", "a-web"},
+		{"alice", "cloud-backup-device", "a-dev"},
+		{"alice", "gamebacklog-web", "a-gb"},
+		{"bob", "cloud-backup", "b-web"},
+	} {
+		SaveOAuthRefreshToken(db, c.token, c.client, expires, c.user) //nolint:errcheck
+	}
+
+	if err := DeleteOAuthRefreshTokensByUserExcludingClient(db, "alice", "cloud-backup-device"); err != nil {
+		t.Fatalf("DeleteOAuthRefreshTokensByUserExcludingClient: %v", err)
+	}
+	if n := countOAuthRefreshTokens(t, db, "alice", "cloud-backup-device"); n != 1 {
+		t.Errorf("device refresh tokens = %d, want 1 (excluded)", n)
+	}
+	if n := countOAuthRefreshTokens(t, db, "alice", "cloud-backup"); n != 0 {
+		t.Errorf("web refresh tokens = %d, want 0", n)
+	}
+	if n := countOAuthRefreshTokens(t, db, "alice", "gamebacklog-web"); n != 0 {
+		t.Errorf("gamebacklog refresh tokens = %d, want 0", n)
+	}
+	if n := countOAuthRefreshTokens(t, db, "bob", "cloud-backup"); n != 1 {
+		t.Errorf("bob refresh tokens = %d, want 1 (other user untouched)", n)
+	}
+}

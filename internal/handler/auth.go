@@ -236,14 +236,66 @@ func uriOrigin(raw string) string {
 
 var backchannelClient = &http.Client{Timeout: 5 * time.Second}
 
-// fireBackchannelLogout signs a logout token and POSTs it to every client app
-// that holds an active OAuth refresh token for username. Called after the
-// user's own refresh tokens have been looked up but before they are deleted.
-func (a *App) fireBackchannelLogout(username string, uris []string) {
+// The two cloud-backup OAuth clients. A password change/reset or an account
+// deletion must end web sessions AND desktop devices, so both are revoked
+// together. A plain sign-out revokes neither (see logoutUser).
+const (
+	cloudBackupWebClientID    = "cloud-backup"
+	cloudBackupDeviceClientID = "cloud-backup-device"
+)
+
+var cloudBackupClientIDs = []string{cloudBackupWebClientID, cloudBackupDeviceClientID}
+
+// Back-channel notice reasons. cloud-backup ends only web sessions on
+// "logout" and treats any other or missing reason as end-everything, so
+// revoke paths must never send "logout".
+const (
+	reasonLogout          = "logout"
+	reasonPasswordChanged = "password_changed"
+	reasonPasswordReset   = "password_reset"
+	reasonAccountDeleted  = "account_deleted"
+)
+
+// revokeCloudBackup deletes both clients' codes and refresh tokens in one
+// transaction, then sends one notice per distinct URI with reason. On error
+// NOTHING has been deleted; callers fail closed.
+func (a *App) revokeCloudBackup(username, reason string) error {
+	if err := db.DeleteOAuthClientRowsByUser(a.DB, username, cloudBackupClientIDs); err != nil {
+		return err
+	}
+	uris := make(map[string]struct{})
+	for _, id := range cloudBackupClientIDs {
+		c, err := db.GetOAuthClient(a.DB, id)
+		if err != nil {
+			log.Printf("warn: back-channel lookup %s: %v", id, err)
+			continue
+		}
+		if c != nil && c.BackchannelLogoutURI != "" {
+			uris[c.BackchannelLogoutURI] = struct{}{}
+		}
+	}
+	for uri := range uris {
+		a.fireBackchannelLogout(username, reason, []string{uri})
+	}
+	return nil
+}
+
+// revokeCloudBackupSecondPass runs the all-or-nothing revoke again. It logs
+// errors and never fails the request. Callers defer it right after the user
+// change succeeds, so it runs after the AM browser sessions are gone.
+func (a *App) revokeCloudBackupSecondPass(username string) {
+	if err := db.DeleteOAuthClientRowsByUser(a.DB, username, cloudBackupClientIDs); err != nil {
+		log.Printf("warn: second-pass cloud-backup revoke for %s: %v", username, err)
+	}
+}
+
+// fireBackchannelLogout signs a logout token carrying reason and POSTs it to
+// every URI in uris. Fire-and-forget: 5 s timeout, no retry, errors logged.
+func (a *App) fireBackchannelLogout(username, reason string, uris []string) {
 	if len(uris) == 0 {
 		return
 	}
-	token, err := auth.SignLogoutToken(a.privateKey(), a.Cfg.JWTIssuer, username)
+	token, err := auth.SignLogoutToken(a.privateKey(), a.Cfg.JWTIssuer, username, reason)
 	if err != nil {
 		log.Printf("backchannel logout: sign token: %v", err)
 		return
@@ -265,9 +317,11 @@ func (a *App) fireBackchannelLogout(username string, uris []string) {
 	}
 }
 
-// logoutUser revokes the session refresh token, clears all OAuth refresh tokens
-// for the user, fires backchannel logout to registered clients, and clears the
-// refreshToken cookie. Returns the username (empty string if no session cookie).
+// logoutUser revokes the session refresh token, clears every client's OAuth
+// refresh tokens for the user except cloud-backup-device (desktops keep
+// backing up), fires backchannel logout to registered clients with reason
+// "logout", and clears the refreshToken cookie. Returns the username (empty
+// string if no session cookie).
 func (a *App) logoutUser(w http.ResponseWriter, r *http.Request) string {
 	username := ""
 	if rt, err := r.Cookie("refreshToken"); err == nil && rt.Value != "" {
@@ -288,8 +342,10 @@ func (a *App) logoutUser(w http.ResponseWriter, r *http.Request) string {
 		if err != nil {
 			log.Printf("backchannel logout: get URIs: %v", err)
 		}
-		_ = db.DeleteOAuthRefreshTokensByUser(a.DB, username)
-		a.fireBackchannelLogout(username, uris)
+		// Plain sign-out keeps the desktop device tokens; the "logout" reason
+		// tells cloud-backup to end web sessions only.
+		_ = db.DeleteOAuthRefreshTokensByUserExcludingClient(a.DB, username, cloudBackupDeviceClientID)
+		a.fireBackchannelLogout(username, reasonLogout, uris)
 	}
 	return username
 }
@@ -366,14 +422,22 @@ func (a *App) DeleteAccount(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if err := a.revokeCloudBackup(username, reasonAccountDeleted); err != nil {
+		jsonErr(w, http.StatusInternalServerError, "Failed to delete account")
+		return
+	}
 	if err := db.DeleteUser(a.DB, username); err != nil {
 		jsonErr(w, http.StatusInternalServerError, "Failed to delete account")
 		return
 	}
 	_ = db.DeleteRefreshTokensByUser(a.DB, username)
 	_ = db.DeleteAllPasskeysByUser(a.DB, username)
-	_ = db.DeleteOAuthRefreshTokensByUser(a.DB, username)
-	_ = db.DeleteOAuthAuthCodesByUser(a.DB, username)
+	if err := db.DeleteOAuthRefreshTokensByUser(a.DB, username); err != nil {
+		log.Printf("warn: second-pass oauth refresh token delete for %s: %v", username, err)
+	}
+	if err := db.DeleteOAuthAuthCodesByUser(a.DB, username); err != nil {
+		log.Printf("warn: second-pass oauth auth code delete for %s: %v", username, err)
+	}
 	_ = db.DeletePasswordResetTokensByUser(a.DB, username)
 	_ = db.DeleteEmailVerificationsByUser(a.DB, username)
 
@@ -428,10 +492,15 @@ func (a *App) ChangePassword(w http.ResponseWriter, r *http.Request) {
 	user.Hash = newHash
 	user.Salt = newSalt
 	user.RecoveryCodes = hashes
+	if err := a.revokeCloudBackup(username, reasonPasswordChanged); err != nil {
+		jsonErr(w, http.StatusInternalServerError, "Password change failed")
+		return
+	}
 	if err := db.UpdateUser(a.DB, user); err != nil {
 		jsonErr(w, http.StatusInternalServerError, "Password change failed")
 		return
 	}
+	defer a.revokeCloudBackupSecondPass(username)
 	if err := db.DeleteRefreshTokensByUser(a.DB, username); err != nil {
 		jsonErr(w, http.StatusInternalServerError, "Password change failed")
 		return
@@ -569,12 +638,17 @@ func (a *App) ResetPassword(w http.ResponseWriter, r *http.Request) {
 	user.Hash = newHash
 	user.Salt = newSalt
 	user.RecoveryCodes = hashes
+	if err := a.revokeCloudBackup(username, reasonPasswordReset); err != nil {
+		jsonErr(w, http.StatusInternalServerError, "Reset failed")
+		return
+	}
 	if err := db.UpdateUser(a.DB, user); err != nil {
 		jsonErr(w, http.StatusInternalServerError, "Reset failed")
 		return
 	}
-	db.DeleteRefreshTokensByUser(a.DB, username)         //nolint:errcheck
-	db.DeletePasswordResetTokensByUser(a.DB, username)   //nolint:errcheck
+	defer a.revokeCloudBackupSecondPass(username)
+	db.DeleteRefreshTokensByUser(a.DB, username)       //nolint:errcheck
+	db.DeletePasswordResetTokensByUser(a.DB, username) //nolint:errcheck
 
 	accessToken, csrfToken, err := a.issueSession(w, r, username)
 	if err != nil {

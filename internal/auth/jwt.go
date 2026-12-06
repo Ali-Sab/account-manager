@@ -14,6 +14,30 @@ type Claims struct {
 	MFAPending bool `json:"mfaPending,omitempty"`
 	// Set by SignAccessToken when admin is true; omitted otherwise.
 	Admin bool `json:"admin,omitempty"`
+	// UID is users.id, set only by SignOAuthAccessToken; omitted when zero.
+	// users.id is AUTOINCREMENT and never reused, so cloud-backup can key
+	// accounts by it even if a username is reused.
+	UID int64 `json:"uid,omitempty"`
+}
+
+// SignOAuthAccessToken issues an RS256 OAuth access token like SignAccessToken
+// and carries uid (users.id); cloud-backup keys accounts by uid because
+// usernames can be reused.
+func SignOAuthAccessToken(priv *rsa.PrivateKey, issuer, sub, audience string, admin bool, uid int64, duration time.Duration) (string, error) {
+	now := time.Now()
+	claims := Claims{
+		RegisteredClaims: jwt.RegisteredClaims{
+			Subject:   sub,
+			Audience:  jwt.ClaimStrings{audience},
+			Issuer:    issuer,
+			IssuedAt:  jwt.NewNumericDate(now),
+			ExpiresAt: jwt.NewNumericDate(now.Add(duration)),
+		},
+		Admin: admin,
+		UID:   uid,
+	}
+	t := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	return t.SignedString(priv)
 }
 
 // SignAccessToken issues an RS256 JWT like SignToken and sets the admin claim when admin is true.
@@ -79,7 +103,8 @@ func VerifyMFAToken(pub *rsa.PublicKey, issuer, tokenStr string) (*Claims, error
 
 // SignLogoutToken issues a short-lived backchannel logout token (OIDC Back-Channel Logout).
 // Clients verify the signature and the presence of the backchannel-logout event claim.
-func SignLogoutToken(priv *rsa.PrivateKey, issuer, subject string) (string, error) {
+// reason, when non-empty, is carried as the "reason" claim.
+func SignLogoutToken(priv *rsa.PrivateKey, issuer, subject, reason string) (string, error) {
 	jtiBytes := make([]byte, 16)
 	if _, err := rand.Read(jtiBytes); err != nil {
 		return "", err
@@ -94,6 +119,9 @@ func SignLogoutToken(priv *rsa.PrivateKey, issuer, subject string) (string, erro
 		"events": map[string]any{
 			"http://schemas.openid.net/event/backchannel-logout": map[string]any{},
 		},
+	}
+	if reason != "" {
+		claims["reason"] = reason
 	}
 	t := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
 	return t.SignedString(priv)

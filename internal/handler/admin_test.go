@@ -2,6 +2,7 @@ package handler
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -217,4 +218,67 @@ func TestAdminCreateInvite_NonAdmin(t *testing.T) {
 	if w.Code != http.StatusForbidden {
 		t.Errorf("want 403 for non-admin, got %d", w.Code)
 	}
+}
+
+// ─── AdminDeleteUser: cloud-backup revocation ────────────────────────────────
+
+func TestAdminDeleteUser_NotifiesCloudBackup(t *testing.T) {
+	app := newTestApp(t)
+	router := buildRouter(app)
+	username, _, _ := seedAccount(t, app.DB)
+	accessToken := seedAccessToken(t, app, username)
+	seedNonAdminUser(t, app, "bob")
+	_, _, rec := seedCloudBackupClients(t, app)
+	gbClientID, _ := seedOAuthClient(t, app)
+
+	saveOAuthToken(t, app, "web-raw", cloudBackupWebClientID, "bob")
+	saveOAuthToken(t, app, "device-raw", cloudBackupDeviceClientID, "bob")
+	saveOAuthToken(t, app, "gb-raw", gbClientID, "bob")
+	seedUnusedAuthCode(t, app, "web-code", cloudBackupWebClientID, cloudBackupRedirect, "bob")
+	seedUnusedAuthCode(t, app, "device-code", cloudBackupDeviceClientID, cloudBackupRedirect, "bob")
+	seedUnusedAuthCode(t, app, "gb-code", gbClientID, "http://localhost:3000/cb", "bob")
+
+	w := doRequest(t, router, http.MethodDelete, "/api/admin/users/bob",
+		nil, nil, map[string]string{"Authorization": "Bearer " + accessToken})
+	if w.Code != http.StatusOK {
+		t.Fatalf("admin delete: want 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if got := rec.Next(t); got.Sub != "bob" || got.Reason != "account_deleted" {
+		t.Errorf("notice = %+v, want sub bob reason account_deleted", got)
+	}
+	if tokens, codes := countUserOAuthRows(t, app, "bob"); tokens != 0 || codes != 0 {
+		t.Errorf("admin deletion must remove every OAuth row for bob: tokens=%d codes=%d", tokens, codes)
+	}
+}
+
+func TestAdminDeleteUser_FailsWhenRevokeFails(t *testing.T) {
+	app := newTestApp(t)
+	router := buildRouter(app)
+	username, _, _ := seedAccount(t, app.DB)
+	accessToken := seedAccessToken(t, app, username)
+	seedNonAdminUser(t, app, "bob")
+	_, _, rec := seedCloudBackupClients(t, app)
+
+	saveOAuthToken(t, app, "revoke-rt", cloudBackupWebClientID, "bob")
+	if err := db.SaveOAuthAuthCode(app.DB, "revoke-code-1", cloudBackupWebClientID, cloudBackupRedirect, "", "", time.Now().Add(5*time.Minute).UnixMilli(), "bob"); err != nil {
+		t.Fatalf("SaveOAuthAuthCode: %v", err)
+	}
+	if _, err := app.DB.Exec(`CREATE TRIGGER abort_auth_code_delete BEFORE DELETE ON oauth_auth_codes
+		BEGIN SELECT RAISE(ABORT, 'auth code delete blocked'); END`); err != nil {
+		t.Fatalf("create abort trigger: %v", err)
+	}
+
+	w := doRequest(t, router, http.MethodDelete, "/api/admin/users/bob",
+		nil, nil, map[string]string{"Authorization": "Bearer " + accessToken})
+	if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), "Failed to delete user") {
+		t.Fatalf("admin delete: want 500 Failed to delete user, got %d: %s", w.Code, w.Body.String())
+	}
+	u, err := db.GetUser(app.DB, "bob")
+	if err != nil || u == nil {
+		t.Errorf("failed revoke must leave the target in place: user=%v err=%v", u, err)
+	}
+	if !oauthRefreshTokenExists(t, app, sha256Hex("revoke-rt")) {
+		t.Error("rollback must leave the refresh token in place")
+	}
+	rec.AssertNone(t)
 }

@@ -65,15 +65,18 @@ All tokens are RS256 JWTs signed with the private key in `DATA_DIR/keys/private.
 | `gamebacklog` | game backlog app (via PKCE flow) | 1h | gamebacklog API |
 | `claude-portal` | claude-portal (homelab-infra, served at `/claude/`) via PKCE flow | 1h | claude-portal |
 | `pi-health` | pi-health (homelab-infra, served at `/health/`) via PKCE flow | 1h | pi-health |
+| `cloud-backup` | cloud-backup web + desktop (homelab-infra, served at `/backup/`) via PKCE flow | 1h | cloud-backup-server |
 | `mcp` | Claude.ai (via MCP OAuth flow) | 30d | MCP server in gamebacklog |
 
 `auth.SignToken(priv, issuer, sub, audience, duration)` signs tokens without an admin claim. `auth.SignAccessToken(priv, issuer, sub, audience, admin, duration)` is the same signer and is used by `/token`; it sets `"admin": true` when `admin` is true. Relying parties verify locally using the public key from `/.well-known/jwks.json` — no round-trip needed.
 
-OAuth access tokens (`/token`) of the admin user (`users.is_admin = 1`) carry `"admin": true` on every audience; other users' tokens carry no `admin` claim. The flag is re-read from the DB on every token grant, including refresh, so a demoted admin stops getting the claim on the next refresh. `claude-portal` and `pi-health` admit only tokens with `admin: true`. Discovery (`/.well-known/oauth-authorization-server`) lists `admin` in `claims_supported`. A `/token` request for a user that no longer exists gets `400 invalid_grant`. The admin flag is read only at grant and refresh time, so a demoted admin's existing access token keeps the `admin` claim until it expires (up to 30 days for the `mcp` audience).
+OAuth access tokens (`/token`) of the admin user (`users.is_admin = 1`) carry `"admin": true` on every audience; other users' tokens carry no `admin` claim. The flag is re-read from the DB on every token grant, including refresh, so a demoted admin stops getting the claim on the next refresh. `claude-portal` and `pi-health` admit only tokens with `admin: true`. Discovery (`/.well-known/oauth-authorization-server`) lists `admin` and `uid` in `claims_supported`. A `/token` request for a user that no longer exists gets `400 invalid_grant`; a database error gets `500 server_error`. The admin flag is read only at grant and refresh time, so a demoted admin's existing access token keeps the `admin` claim until it expires (up to 30 days for the `mcp` audience).
+
+OAuth access tokens also carry `uid` (`users.id`, never reused; `users.id` is AUTOINCREMENT). Password change, password reset and account deletion revoke the auth codes and refresh tokens of both `cloud-backup` clients before the change and again after it, and send their back-channel logout with reason `password_changed`, `password_reset` or `account_deleted`. The change fails (HTTP 500) if the first revoke fails. A plain sign-out (`logoutUser`) deletes every client's OAuth refresh tokens except `cloud-backup-device` and sends reason `logout`. Any future "log out everywhere" or admin forced-logout feature must revoke both cloud-backup clients and send a reason other than `logout`.
 
 ## OAuth clients
 
-Six well-known clients are seeded at first startup via `internal/setup/setup.go`:
+Eight well-known clients are seeded at first startup via `internal/setup/setup.go`:
 
 - `claude-mcp` — Claude.ai's MCP connector. Audience `mcp`.
 - `gamebacklog-web` — game backlog PKCE login flow. Audience `gamebacklog`. Redirect from `GAMEBACKLOG_REDIRECT_URI`, re-synced at start.
@@ -81,6 +84,8 @@ Six well-known clients are seeded at first startup via `internal/setup/setup.go`
 - `chore-chart` — chore-chart PKCE login flow. Audience `chore-chart`. Redirect from `CHORE_CHART_REDIRECT_URI`, re-synced at start.
 - `claude-portal` — claude-portal account login. Audience `claude-portal`. Redirect from `CLAUDE_PORTAL_REDIRECT_URI`, re-synced at start. Its secret is also set by homelab-infra's `make setup-portal-sso`, which overrides the one printed here.
 - `pi-health` — pi-health device health page, PKCE login flow. Audience `pi-health`. Redirect from `PI_HEALTH_REDIRECT_URI` and back-channel URI from `PI_HEALTH_BACKCHANNEL_URI`, re-synced at start. pi-health admits only tokens with `admin: true`.
+- `cloud-backup` — cloud-backup web login. Audience `cloud-backup`. Redirect from `CLOUD_BACKUP_REDIRECT_URI` and back-channel URI from `CLOUD_BACKUP_BACKCHANNEL_URI`, re-synced at start.
+- `cloud-backup-device` — cloud-backup desktop login. Audience `cloud-backup`. Same redirect and back-channel URIs as the web client.
 
 `POST /api/mcp-client` returns the `claude-mcp` credentials only to the `gamebacklog-web` client (HTTP Basic auth); other clients get 403. It ignores the request body.
 

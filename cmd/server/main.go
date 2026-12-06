@@ -32,6 +32,7 @@ func main() {
 		setup.ClientURIs{RedirectURI: cfg.ChoreChartRedirect, BackchannelURI: cfg.ChoreChartBackchannelURI},
 		setup.ClientURIs{RedirectURI: cfg.ClaudePortalRedirect},
 		setup.ClientURIs{RedirectURI: cfg.PiHealthRedirect, BackchannelURI: cfg.PiHealthBackchannelURI},
+		setup.ClientURIs{RedirectURI: cfg.CloudBackupRedirect, BackchannelURI: cfg.CloudBackupBackchannelURI},
 		sqlDB,
 	)
 	if err != nil {

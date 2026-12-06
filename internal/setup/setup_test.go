@@ -311,7 +311,7 @@ func TestEnsureInitializedPassesPiHealthURIs(t *testing.T) {
 			RedirectURI:    "https://" + host + ".example.ts.net/health/oauth/callback",
 			BackchannelURI: "http://" + host + ":8084/health/api/auth/backchannel-logout",
 		}
-		if _, err := EnsureInitialized(dataDir, none, none, none, portal, health, sqlDB); err != nil {
+		if _, err := EnsureInitialized(dataDir, none, none, none, portal, health, none, sqlDB); err != nil {
 			t.Fatalf("EnsureInitialized(%s): %v", host, err)
 		}
 
@@ -337,10 +337,10 @@ func TestEnsureInitializedSeedsAllClients(t *testing.T) {
 	dataDir := t.TempDir()
 	none := ClientURIs{}
 
-	if _, err := EnsureInitialized(dataDir, none, none, none, none, none, sqlDB); err != nil {
+	if _, err := EnsureInitialized(dataDir, none, none, none, none, none, none, sqlDB); err != nil {
 		t.Fatalf("EnsureInitialized: %v", err)
 	}
-	ids := []string{"claude-mcp", "gamebacklog-web", "service-manager", "chore-chart", "claude-portal", "pi-health"}
+	ids := []string{"claude-mcp", "gamebacklog-web", "service-manager", "chore-chart", "claude-portal", "pi-health", "cloud-backup", "cloud-backup-device"}
 	for _, id := range ids {
 		c, err := db.GetOAuthClient(sqlDB, id)
 		if err != nil {
@@ -350,14 +350,337 @@ func TestEnsureInitializedSeedsAllClients(t *testing.T) {
 			t.Errorf("client %s missing after EnsureInitialized", id)
 		}
 	}
-	if n := countClients(t, sqlDB); n != 6 {
-		t.Errorf("oauth_clients rows = %d, want 6", n)
+	if n := countClients(t, sqlDB); n != 8 {
+		t.Errorf("oauth_clients rows = %d, want 8", n)
 	}
 
-	if _, err := EnsureInitialized(dataDir, none, none, none, none, none, sqlDB); err != nil {
+	if _, err := EnsureInitialized(dataDir, none, none, none, none, none, none, sqlDB); err != nil {
 		t.Fatalf("second EnsureInitialized: %v", err)
 	}
-	if n := countClients(t, sqlDB); n != 6 {
-		t.Errorf("oauth_clients rows after second call = %d, want 6", n)
+	if n := countClients(t, sqlDB); n != 8 {
+		t.Errorf("oauth_clients rows after second call = %d, want 8", n)
+	}
+}
+
+// ─── cloud-backup clients ─────────────────────────────────────────────────────
+
+const (
+	cloudBackupDefaultRedirect = "http://localhost:8085/backup/oauth/callback"
+	cloudBackupWebLabel        = "Cloud Backup web client (copy these into homelab-infra env/cloud-backup-server.env as OAUTH_CLIENT_SECRET)"
+	cloudBackupDeviceLabel     = "Cloud Backup device client (copy these into homelab-infra env/cloud-backup-server.env as OAUTH_DEVICE_CLIENT_SECRET)"
+)
+
+func TestSeedCloudBackupClientCreates(t *testing.T) {
+	sqlDB := openTestDB(t)
+	uri := "https://pi.example.ts.net/backup/oauth/callback"
+	bc := "http://cloud-backup-server:8085/backup/api/auth/backchannel-logout"
+
+	nc, err := seedCloudBackupClient(sqlDB, ClientURIs{RedirectURI: uri, BackchannelURI: bc})
+	if err != nil {
+		t.Fatalf("seedCloudBackupClient: %v", err)
+	}
+	if nc == nil {
+		t.Fatal("expected new credentials, got nil")
+	}
+	if nc.clientID != "cloud-backup" {
+		t.Errorf("clientID = %q, want cloud-backup", nc.clientID)
+	}
+	if nc.label != cloudBackupWebLabel {
+		t.Errorf("label = %q, want %q", nc.label, cloudBackupWebLabel)
+	}
+	if !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(nc.clientSecret) {
+		t.Errorf("clientSecret %q is not 64 lowercase hex chars", nc.clientSecret)
+	}
+
+	c := mustGetClient(t, sqlDB, "cloud-backup")
+	if c.Audience != "cloud-backup" {
+		t.Errorf("Audience = %q, want cloud-backup", c.Audience)
+	}
+	if c.Name != "Cloud Backup" {
+		t.Errorf("Name = %q, want Cloud Backup", c.Name)
+	}
+	if !reflect.DeepEqual(c.RedirectURIs, []string{uri}) {
+		t.Errorf("RedirectURIs = %v, want [%s]", c.RedirectURIs, uri)
+	}
+	if c.BackchannelLogoutURI != bc {
+		t.Errorf("BackchannelLogoutURI = %q, want %q", c.BackchannelLogoutURI, bc)
+	}
+	if c.ClientSecretHash != sha256Hex(nc.clientSecret) {
+		t.Errorf("ClientSecretHash = %q, want sha256 of the secret", c.ClientSecretHash)
+	}
+	if c.ClientSecret != nc.clientSecret {
+		t.Errorf("stored ClientSecret does not match the returned secret")
+	}
+}
+
+func TestSeedCloudBackupClientDefault(t *testing.T) {
+	sqlDB := openTestDB(t)
+
+	nc, err := seedCloudBackupClient(sqlDB, ClientURIs{})
+	if err != nil {
+		t.Fatalf("seedCloudBackupClient: %v", err)
+	}
+	if nc == nil {
+		t.Fatal("expected new credentials, got nil")
+	}
+	c := mustGetClient(t, sqlDB, "cloud-backup")
+	if !reflect.DeepEqual(c.RedirectURIs, []string{cloudBackupDefaultRedirect}) {
+		t.Errorf("RedirectURIs = %v, want [%s]", c.RedirectURIs, cloudBackupDefaultRedirect)
+	}
+	if c.BackchannelLogoutURI != "" {
+		t.Errorf("BackchannelLogoutURI = %q, want empty", c.BackchannelLogoutURI)
+	}
+}
+
+func TestSeedCloudBackupClientResync(t *testing.T) {
+	sqlDB := openTestDB(t)
+	a := ClientURIs{
+		RedirectURI:    "https://a.example.ts.net/backup/oauth/callback",
+		BackchannelURI: "http://bc1:8085/backup/api/auth/backchannel-logout",
+	}
+	b := ClientURIs{
+		RedirectURI:    "https://b.example.ts.net/backup/oauth/callback",
+		BackchannelURI: "http://bc2:8085/backup/api/auth/backchannel-logout",
+	}
+
+	if nc, err := seedCloudBackupClient(sqlDB, a); err != nil || nc == nil {
+		t.Fatalf("first seed: nc=%v err=%v", nc, err)
+	}
+	c := mustGetClient(t, sqlDB, "cloud-backup")
+	c.ClientSecretHash = "rotated"
+	if err := db.UpsertOAuthClient(sqlDB, c); err != nil {
+		t.Fatalf("UpsertOAuthClient: %v", err)
+	}
+
+	nc, err := seedCloudBackupClient(sqlDB, b)
+	if err != nil {
+		t.Fatalf("second seed: %v", err)
+	}
+	if nc != nil {
+		t.Errorf("second seed returned credentials %+v, want nil", nc)
+	}
+	got := mustGetClient(t, sqlDB, "cloud-backup")
+	if !reflect.DeepEqual(got.RedirectURIs, []string{b.RedirectURI}) {
+		t.Errorf("RedirectURIs = %v, want [%s]", got.RedirectURIs, b.RedirectURI)
+	}
+	if got.BackchannelLogoutURI != b.BackchannelURI {
+		t.Errorf("BackchannelLogoutURI = %q, want %q", got.BackchannelLogoutURI, b.BackchannelURI)
+	}
+	if got.ClientSecretHash != "rotated" {
+		t.Errorf("ClientSecretHash = %q, want rotated (kept)", got.ClientSecretHash)
+	}
+}
+
+func TestSeedCloudBackupClientResyncKeepsBackchannelWhenEmpty(t *testing.T) {
+	sqlDB := openTestDB(t)
+	uri := "https://pi.example.ts.net/backup/oauth/callback"
+	bc := "http://cloud-backup-server:8085/backup/api/auth/backchannel-logout"
+
+	if nc, err := seedCloudBackupClient(sqlDB, ClientURIs{RedirectURI: uri, BackchannelURI: bc}); err != nil || nc == nil {
+		t.Fatalf("first seed: nc=%v err=%v", nc, err)
+	}
+	if nc, err := seedCloudBackupClient(sqlDB, ClientURIs{RedirectURI: uri}); err != nil || nc != nil {
+		t.Fatalf("second seed: nc=%v err=%v, want nil, nil", nc, err)
+	}
+	if got := mustGetClient(t, sqlDB, "cloud-backup"); got.BackchannelLogoutURI != bc {
+		t.Errorf("BackchannelLogoutURI = %q, want %q (kept)", got.BackchannelLogoutURI, bc)
+	}
+}
+
+func TestSeedCloudBackupClientIdempotent(t *testing.T) {
+	sqlDB := openTestDB(t)
+	uris := ClientURIs{
+		RedirectURI:    "https://pi.example.ts.net/backup/oauth/callback",
+		BackchannelURI: "http://cloud-backup-server:8085/backup/api/auth/backchannel-logout",
+	}
+
+	if nc, err := seedCloudBackupClient(sqlDB, uris); err != nil || nc == nil {
+		t.Fatalf("first seed: nc=%v err=%v", nc, err)
+	}
+	first := mustGetClient(t, sqlDB, "cloud-backup")
+
+	nc, err := seedCloudBackupClient(sqlDB, uris)
+	if err != nil {
+		t.Fatalf("second seed: %v", err)
+	}
+	if nc != nil {
+		t.Errorf("second seed returned credentials %+v, want nil", nc)
+	}
+	second := mustGetClient(t, sqlDB, "cloud-backup")
+	if !reflect.DeepEqual(first, second) {
+		t.Errorf("row changed on second seed: %+v -> %+v", first, second)
+	}
+	if n := countClients(t, sqlDB); n != 1 {
+		t.Errorf("oauth_clients rows = %d, want 1", n)
+	}
+}
+
+func TestSeedCloudBackupDeviceClientCreates(t *testing.T) {
+	sqlDB := openTestDB(t)
+	uri := "https://pi.example.ts.net/backup/oauth/callback"
+	bc := "http://cloud-backup-server:8085/backup/api/auth/backchannel-logout"
+
+	nc, err := seedCloudBackupDeviceClient(sqlDB, ClientURIs{RedirectURI: uri, BackchannelURI: bc})
+	if err != nil {
+		t.Fatalf("seedCloudBackupDeviceClient: %v", err)
+	}
+	if nc == nil {
+		t.Fatal("expected new credentials, got nil")
+	}
+	if nc.clientID != "cloud-backup-device" {
+		t.Errorf("clientID = %q, want cloud-backup-device", nc.clientID)
+	}
+	if nc.label != cloudBackupDeviceLabel {
+		t.Errorf("label = %q, want %q", nc.label, cloudBackupDeviceLabel)
+	}
+	if !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(nc.clientSecret) {
+		t.Errorf("clientSecret %q is not 64 lowercase hex chars", nc.clientSecret)
+	}
+
+	c := mustGetClient(t, sqlDB, "cloud-backup-device")
+	if c.Audience != "cloud-backup" {
+		t.Errorf("Audience = %q, want cloud-backup", c.Audience)
+	}
+	if c.Name != "Cloud Backup (desktop)" {
+		t.Errorf("Name = %q, want Cloud Backup (desktop)", c.Name)
+	}
+	if !reflect.DeepEqual(c.RedirectURIs, []string{uri}) {
+		t.Errorf("RedirectURIs = %v, want [%s]", c.RedirectURIs, uri)
+	}
+	if c.BackchannelLogoutURI != bc {
+		t.Errorf("BackchannelLogoutURI = %q, want %q", c.BackchannelLogoutURI, bc)
+	}
+	if c.ClientSecretHash != sha256Hex(nc.clientSecret) {
+		t.Errorf("ClientSecretHash = %q, want sha256 of the secret", c.ClientSecretHash)
+	}
+	if c.ClientSecret != nc.clientSecret {
+		t.Errorf("stored ClientSecret does not match the returned secret")
+	}
+}
+
+func TestSeedCloudBackupDeviceClientDefault(t *testing.T) {
+	sqlDB := openTestDB(t)
+
+	nc, err := seedCloudBackupDeviceClient(sqlDB, ClientURIs{})
+	if err != nil {
+		t.Fatalf("seedCloudBackupDeviceClient: %v", err)
+	}
+	if nc == nil {
+		t.Fatal("expected new credentials, got nil")
+	}
+	c := mustGetClient(t, sqlDB, "cloud-backup-device")
+	if !reflect.DeepEqual(c.RedirectURIs, []string{cloudBackupDefaultRedirect}) {
+		t.Errorf("RedirectURIs = %v, want [%s]", c.RedirectURIs, cloudBackupDefaultRedirect)
+	}
+	if c.BackchannelLogoutURI != "" {
+		t.Errorf("BackchannelLogoutURI = %q, want empty", c.BackchannelLogoutURI)
+	}
+}
+
+func TestSeedCloudBackupDeviceClientResync(t *testing.T) {
+	sqlDB := openTestDB(t)
+	a := ClientURIs{
+		RedirectURI:    "https://a.example.ts.net/backup/oauth/callback",
+		BackchannelURI: "http://bc1:8085/backup/api/auth/backchannel-logout",
+	}
+	b := ClientURIs{
+		RedirectURI:    "https://b.example.ts.net/backup/oauth/callback",
+		BackchannelURI: "http://bc2:8085/backup/api/auth/backchannel-logout",
+	}
+
+	if nc, err := seedCloudBackupDeviceClient(sqlDB, a); err != nil || nc == nil {
+		t.Fatalf("first seed: nc=%v err=%v", nc, err)
+	}
+	c := mustGetClient(t, sqlDB, "cloud-backup-device")
+	c.ClientSecretHash = "rotated"
+	if err := db.UpsertOAuthClient(sqlDB, c); err != nil {
+		t.Fatalf("UpsertOAuthClient: %v", err)
+	}
+
+	nc, err := seedCloudBackupDeviceClient(sqlDB, b)
+	if err != nil {
+		t.Fatalf("second seed: %v", err)
+	}
+	if nc != nil {
+		t.Errorf("second seed returned credentials %+v, want nil", nc)
+	}
+	got := mustGetClient(t, sqlDB, "cloud-backup-device")
+	if !reflect.DeepEqual(got.RedirectURIs, []string{b.RedirectURI}) {
+		t.Errorf("RedirectURIs = %v, want [%s]", got.RedirectURIs, b.RedirectURI)
+	}
+	if got.BackchannelLogoutURI != b.BackchannelURI {
+		t.Errorf("BackchannelLogoutURI = %q, want %q", got.BackchannelLogoutURI, b.BackchannelURI)
+	}
+	if got.ClientSecretHash != "rotated" {
+		t.Errorf("ClientSecretHash = %q, want rotated (kept)", got.ClientSecretHash)
+	}
+}
+
+func TestSeedCloudBackupDeviceClientResyncKeepsBackchannelWhenEmpty(t *testing.T) {
+	sqlDB := openTestDB(t)
+	uri := "https://pi.example.ts.net/backup/oauth/callback"
+	bc := "http://cloud-backup-server:8085/backup/api/auth/backchannel-logout"
+
+	if nc, err := seedCloudBackupDeviceClient(sqlDB, ClientURIs{RedirectURI: uri, BackchannelURI: bc}); err != nil || nc == nil {
+		t.Fatalf("first seed: nc=%v err=%v", nc, err)
+	}
+	if nc, err := seedCloudBackupDeviceClient(sqlDB, ClientURIs{RedirectURI: uri}); err != nil || nc != nil {
+		t.Fatalf("second seed: nc=%v err=%v, want nil, nil", nc, err)
+	}
+	if got := mustGetClient(t, sqlDB, "cloud-backup-device"); got.BackchannelLogoutURI != bc {
+		t.Errorf("BackchannelLogoutURI = %q, want %q (kept)", got.BackchannelLogoutURI, bc)
+	}
+}
+
+func TestSeedCloudBackupDeviceClientIdempotent(t *testing.T) {
+	sqlDB := openTestDB(t)
+	uris := ClientURIs{
+		RedirectURI:    "https://pi.example.ts.net/backup/oauth/callback",
+		BackchannelURI: "http://cloud-backup-server:8085/backup/api/auth/backchannel-logout",
+	}
+
+	if nc, err := seedCloudBackupDeviceClient(sqlDB, uris); err != nil || nc == nil {
+		t.Fatalf("first seed: nc=%v err=%v", nc, err)
+	}
+	first := mustGetClient(t, sqlDB, "cloud-backup-device")
+
+	nc, err := seedCloudBackupDeviceClient(sqlDB, uris)
+	if err != nil {
+		t.Fatalf("second seed: %v", err)
+	}
+	if nc != nil {
+		t.Errorf("second seed returned credentials %+v, want nil", nc)
+	}
+	second := mustGetClient(t, sqlDB, "cloud-backup-device")
+	if !reflect.DeepEqual(first, second) {
+		t.Errorf("row changed on second seed: %+v -> %+v", first, second)
+	}
+	if n := countClients(t, sqlDB); n != 1 {
+		t.Errorf("oauth_clients rows = %d, want 1", n)
+	}
+}
+
+func TestEnsureInitializedPassesCloudBackupURIs(t *testing.T) {
+	sqlDB := openTestDB(t)
+	dataDir := t.TempDir()
+	none := ClientURIs{}
+
+	for _, host := range []string{"a", "b"} {
+		cb := ClientURIs{
+			RedirectURI:    "https://" + host + ".example.ts.net/backup/oauth/callback",
+			BackchannelURI: "http://" + host + ":8085/backup/api/auth/backchannel-logout",
+		}
+		if _, err := EnsureInitialized(dataDir, none, none, none, none, none, cb, sqlDB); err != nil {
+			t.Fatalf("EnsureInitialized(%s): %v", host, err)
+		}
+		for _, id := range []string{"cloud-backup", "cloud-backup-device"} {
+			got := mustGetClient(t, sqlDB, id)
+			if !reflect.DeepEqual(got.RedirectURIs, []string{cb.RedirectURI}) {
+				t.Errorf("%s RedirectURIs = %v, want [%s]", id, got.RedirectURIs, cb.RedirectURI)
+			}
+			if got.BackchannelLogoutURI != cb.BackchannelURI {
+				t.Errorf("%s BackchannelLogoutURI = %q, want %q", id, got.BackchannelLogoutURI, cb.BackchannelURI)
+			}
+		}
 	}
 }
