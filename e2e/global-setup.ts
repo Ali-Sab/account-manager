@@ -24,6 +24,12 @@ export default async function globalSetup() {
   global.__DATA_DIR__ = dataDir;
   process.env.AM_DATA_DIR = dataDir;
 
+  // stdout (credential block) and stderr ("listening on") are two pipes with
+  // no cross-stream ordering, so buffer both and resolve only when the
+  // buffer holds BOTH markers: "[setup] Done." proves the stdout block has
+  // fully arrived — the credentials print before it (setup.go:120-132).
+  let output = "";
+
   await new Promise<void>((resolve, reject) => {
     // In Docker the binary is pre-built and E2E_SERVER_BIN points at it.
     // Locally we fall back to "go run ./cmd/server" so no extra setup is needed.
@@ -54,8 +60,12 @@ export default async function globalSetup() {
 
     function onOutput(chunk: Buffer) {
       const text = chunk.toString();
+      output += text;
+      // The echo includes the throwaway CLIENT_SECRET lines. Accepted:
+      // these secrets are random per run and die with the temp dataDir;
+      // buffering/redacting the echo would kill live startup diagnostics.
       process.stdout.write("[server] " + text);
-      if (text.includes("listening on")) {
+      if (output.includes("[setup] Done.") && output.includes("listening on")) {
         clearTimeout(timeout);
         resolve();
       }
@@ -71,6 +81,28 @@ export default async function globalSetup() {
       }
     });
   });
+
+  const secrets = parseClientSecrets(output);
+  fs.writeFileSync(path.join(dataDir, "client-secrets.json"), JSON.stringify(secrets), { mode: 0o600 });
+}
+
+/** Parse the "SAVE THESE CREDENTIALS" block the server prints at first startup. */
+function parseClientSecrets(text: string): Record<string, string> {
+  const secrets: Record<string, string> = {};
+  let currentId = "";
+  for (const line of text.split("\n")) {
+    const id = line.match(/^\s{4}CLIENT_ID:\s+(\S+)\s*$/);
+    if (id) {
+      currentId = id[1];
+      continue;
+    }
+    const secret = line.match(/^\s{4}CLIENT_SECRET:\s+(\S+)\s*$/);
+    if (secret && currentId) {
+      secrets[currentId] = secret[1];
+      currentId = "";
+    }
+  }
+  return secrets;
 }
 
 /** Poll the server's status endpoint until it responds or we time out. */

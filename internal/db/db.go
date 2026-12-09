@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -164,6 +165,27 @@ func migrate(db *sql.DB) error {
 		}
 	}
 
+	// OAuth client secrets are hash-only at rest, except claude-mcp: its
+	// plaintext is served by /api/mcp-client (handler/mcp.go) and setup's
+	// rotation check requires it non-empty (setup.go seedMCPClient). Every
+	// other client authenticates by client_secret_hash only (handler/oauth.go
+	// TokenPOST), so its plaintext is erased. Runs on every start so secrets
+	// re-inserted by external rotation tooling (homelab-infra gen-client,
+	// setup-authz-sso) are erased again on the next restart.
+	// client_secret != '' matters: SQLite changes() counts matched rows even
+	// when the value is unchanged, so without it all non-exempt rows match
+	// on every restart and the scrub below would fire every time.
+	res, err := db.Exec(`UPDATE oauth_clients SET client_secret = '' WHERE client_id != 'claude-mcp' AND client_secret != ''`)
+	if err != nil {
+		return err
+	}
+	// Erased plaintext can survive in free pages and the WAL. Best-effort:
+	// runs only when this start actually erased something, and a busy live
+	// DB is logged, never allowed to fail db.Open.
+	if n, _ := res.RowsAffected(); n > 0 {
+		scrubErasedClientSecrets(db)
+	}
+
 	// Migrate single-user credentials row → users table (upgrade path).
 	if _, err := db.Exec(`
 		INSERT OR IGNORE INTO users (username, hash, salt, totp_secret, recovery_codes, is_admin, created_at)
@@ -217,4 +239,28 @@ func migrate(db *sql.DB) error {
 
 func isAlreadyExistsErr(err error) bool {
 	return err != nil && (strings.Contains(err.Error(), "duplicate column") || strings.Contains(err.Error(), "already exists"))
+}
+
+// scrubErasedClientSecrets rewrites the DB file so erased client_secret
+// plaintext does not survive in free pages or the WAL. Best-effort by
+// design: it runs only on the start that actually erased something, and
+// any busy/lock failure is logged instead of failing db.Open.
+func scrubErasedClientSecrets(db *sql.DB) {
+	// wal_checkpoint(TRUNCATE) returns (busy, log, checkpointed); busy != 0
+	// means another connection held the DB and old WAL frames remain.
+	var ckBusy, ckLog, ckDone int
+	if err := db.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&ckBusy, &ckLog, &ckDone); err != nil {
+		log.Printf("warn: wal_checkpoint before VACUUM (erased client_secret): %v", err)
+	} else if ckBusy != 0 {
+		log.Printf("warn: WAL checkpoint busy (erased client_secret); old WAL frames persist until the next checkpoint")
+	}
+	if _, err := db.Exec(`VACUUM`); err != nil {
+		log.Printf("warn: VACUUM (erased client_secret): %v — free pages may retain plaintext until the next successful VACUUM", err)
+		return
+	}
+	if err := db.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&ckBusy, &ckLog, &ckDone); err != nil {
+		log.Printf("warn: wal_checkpoint after VACUUM (erased client_secret): %v", err)
+	} else if ckBusy != 0 {
+		log.Printf("warn: WAL checkpoint busy after VACUUM; the old WAL file persists until the next checkpoint")
+	}
 }

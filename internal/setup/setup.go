@@ -28,6 +28,8 @@ type ClientURIs struct {
 //     redirect and backchannel URIs on existing ones.
 //
 // Returns a loaded KeyPair and prints newly generated credentials to stdout.
+// Only claude-mcp's plaintext is stored (served by /api/mcp-client); every
+// other client's secret is printed once and stored hash-only.
 func EnsureInitialized(dataDir string, gamebacklog, serviceManager, choreChart, claudePortal, piHealth, cloudBackup ClientURIs, sqlDB *sql.DB) (*keys.KeyPair, error) {
 	// 1. RSA keys
 	kp, isNew, err := ensureKeys(dataDir)
@@ -165,7 +167,7 @@ func seedMCPClient(sqlDB *sql.DB) (*newCred, error) {
 	}
 
 	// Either first run or an existing row that predates the client_secret column —
-	// generate (or rotate) the secret so the plaintext is stored for display.
+	// generate (or rotate) the secret so the plaintext stays available to /api/mcp-client.
 	secret, err := randomHex(32)
 	if err != nil {
 		return nil, err
@@ -218,7 +220,7 @@ func seedGamebacklogClient(sqlDB *sql.DB, uris ClientURIs) (*newCred, error) {
 	if err := db.UpsertOAuthClient(sqlDB, &db.OAuthClient{
 		ClientID:             "gamebacklog-web",
 		ClientSecretHash:     sha256Hex(secret),
-		ClientSecret:         secret,
+		ClientSecret:         "",
 		RedirectURIs:         []string{uris.RedirectURI},
 		Name:                 "Game Backlog",
 		Audience:             "gamebacklog",
@@ -251,7 +253,7 @@ func seedServiceManagerClient(sqlDB *sql.DB, uris ClientURIs) (*newCred, error) 
 	if err := db.UpsertOAuthClient(sqlDB, &db.OAuthClient{
 		ClientID:             "service-manager",
 		ClientSecretHash:     sha256Hex(secret),
-		ClientSecret:         secret,
+		ClientSecret:         "",
 		RedirectURIs:         []string{uris.RedirectURI},
 		Name:                 "Service Manager",
 		Audience:             "service-manager",
@@ -284,7 +286,7 @@ func seedClaudePortalClient(sqlDB *sql.DB, uris ClientURIs) (*newCred, error) {
 	if err := db.UpsertOAuthClient(sqlDB, &db.OAuthClient{
 		ClientID:             "claude-portal",
 		ClientSecretHash:     sha256Hex(secret),
-		ClientSecret:         secret,
+		ClientSecret:         "",
 		RedirectURIs:         []string{uris.RedirectURI},
 		Name:                 "Claude Portal",
 		Audience:             "claude-portal",
@@ -292,11 +294,10 @@ func seedClaudePortalClient(sqlDB *sql.DB, uris ClientURIs) (*newCred, error) {
 	}); err != nil {
 		return nil, err
 	}
-	return &newCred{
-		label:        "Claude Portal web client (homelab-infra's make setup-portal-sso sets its own secret; you can ignore this one)",
-		clientID:     "claude-portal",
-		clientSecret: secret,
-	}, nil
+	// The secret is never printed or recoverable: nobody uses it —
+	// homelab-infra's `make setup-portal-sso` rotates it before first sign-in —
+	// but the row must exist with a valid hash for `make gen-client-claude-portal`.
+	return nil, nil
 }
 
 func seedPiHealthClient(sqlDB *sql.DB, uris ClientURIs) (*newCred, error) {
@@ -317,7 +318,7 @@ func seedPiHealthClient(sqlDB *sql.DB, uris ClientURIs) (*newCred, error) {
 	if err := db.UpsertOAuthClient(sqlDB, &db.OAuthClient{
 		ClientID:             "pi-health",
 		ClientSecretHash:     sha256Hex(secret),
-		ClientSecret:         secret,
+		ClientSecret:         "",
 		RedirectURIs:         []string{uris.RedirectURI},
 		Name:                 "Pi Health",
 		Audience:             "pi-health",
@@ -353,7 +354,7 @@ func seedCloudBackupClient(sqlDB *sql.DB, uris ClientURIs) (*newCred, error) {
 	if err := db.UpsertOAuthClient(sqlDB, &db.OAuthClient{
 		ClientID:             "cloud-backup",
 		ClientSecretHash:     sha256Hex(secret),
-		ClientSecret:         secret,
+		ClientSecret:         "",
 		RedirectURIs:         []string{uris.RedirectURI},
 		Name:                 "Cloud Backup",
 		Audience:             "cloud-backup",
@@ -386,7 +387,7 @@ func seedCloudBackupDeviceClient(sqlDB *sql.DB, uris ClientURIs) (*newCred, erro
 	if err := db.UpsertOAuthClient(sqlDB, &db.OAuthClient{
 		ClientID:             "cloud-backup-device",
 		ClientSecretHash:     sha256Hex(secret),
-		ClientSecret:         secret,
+		ClientSecret:         "",
 		RedirectURIs:         []string{uris.RedirectURI},
 		Name:                 "Cloud Backup (desktop)",
 		Audience:             "cloud-backup",
@@ -419,7 +420,7 @@ func seedChoreChartClient(sqlDB *sql.DB, uris ClientURIs) (*newCred, error) {
 	if err := db.UpsertOAuthClient(sqlDB, &db.OAuthClient{
 		ClientID:             "chore-chart",
 		ClientSecretHash:     sha256Hex(secret),
-		ClientSecret:         secret,
+		ClientSecret:         "",
 		RedirectURIs:         []string{uris.RedirectURI},
 		Name:                 "Chore Chart",
 		Audience:             "chore-chart",

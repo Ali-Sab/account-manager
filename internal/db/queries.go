@@ -63,7 +63,7 @@ type SetupState struct {
 type OAuthClient struct {
 	ClientID             string
 	ClientSecretHash     string
-	ClientSecret         string // plaintext, stored only for display purposes (e.g. MCP credentials page)
+	ClientSecret         string // plaintext kept ONLY for claude-mcp (served via /api/mcp-client); erased for every other client — verify via ClientSecretHash
 	RedirectURIs         []string
 	Name                 string
 	Audience             string

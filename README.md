@@ -63,9 +63,9 @@ On first run the server:
 
 1. Generates an RSA-2048 keypair at `DATA_DIR/keys/`
 2. Creates the SQLite database and runs all migrations
-3. Seeds one OAuth client entry per relying party service, printing the generated `client_id` and `client_secret` to stdout
+3. Seeds one OAuth client entry per relying party service, printing the generated `client_id` and `client_secret` to stdout (the `claude-portal` client is seeded without printing; its secret is rotated by homelab-infra's `make setup-portal-sso`). Secrets are stored hashed; only the `claude-mcp` secret is kept retrievable, for the MCP settings page.
 
-**The generated secrets are printed once only.** Copy them into the corresponding env files before the process exits.
+**The generated secrets are printed once only and stored as hashes — except the `claude-portal` client, which is seeded silently (homelab-infra's `make setup-portal-sso` sets its real secret).** Copy the printed ones into the corresponding env files before the process exits.
 
 Then visit `/accounts/` to complete the setup wizard (username, optional email, password, TOTP).
 

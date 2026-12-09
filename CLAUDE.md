@@ -53,7 +53,7 @@ CGO_ENABLED=0 go build -o account-manager ./cmd/server
 ./account-manager        # runs setup + starts server
 ```
 
-The binary runs setup automatically on first start: generates RSA keys, runs migrations, seeds OAuth clients. Generated client credentials are printed to stdout once.
+The binary runs setup automatically on first start: generates RSA keys, runs migrations, seeds OAuth clients. Generated client credentials are printed to stdout once, except `claude-portal`, which is seeded silently. Secrets are stored hashed; only the `claude-mcp` secret is kept in plaintext (for the MCP settings page).
 
 ## Token design
 
@@ -82,14 +82,14 @@ Eight well-known clients are seeded at first startup via `internal/setup/setup.g
 - `gamebacklog-web` — game backlog PKCE login flow. Audience `gamebacklog`. Redirect from `GAMEBACKLOG_REDIRECT_URI`, re-synced at start.
 - `service-manager` — service-manager PKCE login flow. Audience `service-manager`. Redirect from `SERVICE_MANAGER_REDIRECT_URI`, re-synced at start.
 - `chore-chart` — chore-chart PKCE login flow. Audience `chore-chart`. Redirect from `CHORE_CHART_REDIRECT_URI`, re-synced at start.
-- `claude-portal` — claude-portal account login. Audience `claude-portal`. Redirect from `CLAUDE_PORTAL_REDIRECT_URI`, re-synced at start. Its secret is also set by homelab-infra's `make setup-portal-sso`, which overrides the one printed here.
+- `claude-portal` — claude-portal account login. Audience `claude-portal`. Redirect from `CLAUDE_PORTAL_REDIRECT_URI`, re-synced at start. Seeded silently; its secret is set by homelab-infra's `make setup-portal-sso`.
 - `pi-health` — pi-health device health page, PKCE login flow. Audience `pi-health`. Redirect from `PI_HEALTH_REDIRECT_URI` and back-channel URI from `PI_HEALTH_BACKCHANNEL_URI`, re-synced at start. pi-health admits only tokens with `admin: true`.
 - `cloud-backup` — cloud-backup web login. Audience `cloud-backup`. Redirect from `CLOUD_BACKUP_REDIRECT_URI` and back-channel URI from `CLOUD_BACKUP_BACKCHANNEL_URI`, re-synced at start.
 - `cloud-backup-device` — cloud-backup desktop login. Audience `cloud-backup`. Same redirect and back-channel URIs as the web client.
 
 `POST /api/mcp-client` returns the `claude-mcp` credentials only to the `gamebacklog-web` client (HTTP Basic auth); other clients get 403. It ignores the request body.
 
-Client credentials are auto-generated and stored hashed in SQLite. The plaintext secret is only printed once at first startup. To rotate: delete the row from `oauth_clients` and restart.
+Client credentials are auto-generated and stored hashed in SQLite. The plaintext secret is printed once at first startup, except `claude-portal` (seeded silently); only `claude-mcp` keeps its plaintext stored, for `/api/mcp-client`. To rotate: delete the row from `oauth_clients` and restart.
 
 The `/authorize` endpoint skips the consent page for already-authenticated users (valid `refreshToken` cookie).
 

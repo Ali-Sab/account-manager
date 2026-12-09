@@ -48,14 +48,8 @@ func TestSeedClaudePortalClientCreates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seedClaudePortalClient: %v", err)
 	}
-	if nc == nil {
-		t.Fatal("expected new credentials, got nil")
-	}
-	if nc.clientID != "claude-portal" {
-		t.Errorf("clientID = %q, want claude-portal", nc.clientID)
-	}
-	if !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(nc.clientSecret) {
-		t.Errorf("clientSecret %q is not 64 lowercase hex chars", nc.clientSecret)
+	if nc != nil {
+		t.Fatalf("expected nil credentials, got %+v", nc)
 	}
 
 	c := mustGetClient(t, sqlDB, "claude-portal")
@@ -71,23 +65,19 @@ func TestSeedClaudePortalClientCreates(t *testing.T) {
 	if c.BackchannelLogoutURI != "" {
 		t.Errorf("BackchannelLogoutURI = %q, want empty", c.BackchannelLogoutURI)
 	}
-	if c.ClientSecretHash != sha256Hex(nc.clientSecret) {
-		t.Errorf("ClientSecretHash = %q, want sha256 of the secret", c.ClientSecretHash)
+	if !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(c.ClientSecretHash) {
+		t.Errorf("ClientSecretHash %q is not 64 lowercase hex chars", c.ClientSecretHash)
 	}
-	if c.ClientSecret != nc.clientSecret {
-		t.Errorf("stored ClientSecret does not match the returned secret")
+	if c.ClientSecret != "" {
+		t.Errorf("stored ClientSecret = %q, want empty (hash-only)", c.ClientSecret)
 	}
 }
 
 func TestSeedClaudePortalClientDefault(t *testing.T) {
 	sqlDB := openTestDB(t)
 
-	nc, err := seedClaudePortalClient(sqlDB, ClientURIs{})
-	if err != nil {
+	if _, err := seedClaudePortalClient(sqlDB, ClientURIs{}); err != nil {
 		t.Fatalf("seedClaudePortalClient: %v", err)
-	}
-	if nc == nil {
-		t.Fatal("expected new credentials, got nil")
 	}
 	c := mustGetClient(t, sqlDB, "claude-portal")
 	want := []string{"http://localhost:7681/oauth/callback"}
@@ -101,8 +91,8 @@ func TestSeedClaudePortalClientResync(t *testing.T) {
 	a := "https://a.example.ts.net/claude/oauth/callback"
 	b := "https://b.example.ts.net/claude/oauth/callback"
 
-	if nc, err := seedClaudePortalClient(sqlDB, ClientURIs{RedirectURI: a}); err != nil || nc == nil {
-		t.Fatalf("first seed: nc=%v err=%v", nc, err)
+	if _, err := seedClaudePortalClient(sqlDB, ClientURIs{RedirectURI: a}); err != nil {
+		t.Fatalf("first seed: %v", err)
 	}
 
 	c := mustGetClient(t, sqlDB, "claude-portal")
@@ -131,8 +121,8 @@ func TestSeedClaudePortalClientIdempotent(t *testing.T) {
 	sqlDB := openTestDB(t)
 	uri := "https://pi.example.ts.net/claude/oauth/callback"
 
-	if nc, err := seedClaudePortalClient(sqlDB, ClientURIs{RedirectURI: uri}); err != nil || nc == nil {
-		t.Fatalf("first seed: nc=%v err=%v", nc, err)
+	if _, err := seedClaudePortalClient(sqlDB, ClientURIs{RedirectURI: uri}); err != nil {
+		t.Fatalf("first seed: %v", err)
 	}
 	first := mustGetClient(t, sqlDB, "claude-portal")
 
@@ -190,8 +180,8 @@ func TestSeedPiHealthClientCreates(t *testing.T) {
 	if c.ClientSecretHash != sha256Hex(nc.clientSecret) {
 		t.Errorf("ClientSecretHash = %q, want sha256 of the secret", c.ClientSecretHash)
 	}
-	if c.ClientSecret != nc.clientSecret {
-		t.Errorf("stored ClientSecret does not match the returned secret")
+	if c.ClientSecret != "" {
+		t.Errorf("stored ClientSecret = %q, want empty (hash-only)", c.ClientSecret)
 	}
 }
 
@@ -348,6 +338,14 @@ func TestEnsureInitializedSeedsAllClients(t *testing.T) {
 		}
 		if c == nil {
 			t.Errorf("client %s missing after EnsureInitialized", id)
+			continue
+		}
+		if id == "claude-mcp" {
+			if c.ClientSecret == "" {
+				t.Errorf("claude-mcp ClientSecret = empty, want plaintext kept")
+			}
+		} else if c.ClientSecret != "" {
+			t.Errorf("%s ClientSecret = %q, want empty (hash-only)", id, c.ClientSecret)
 		}
 	}
 	if n := countClients(t, sqlDB); n != 8 {
@@ -408,8 +406,8 @@ func TestSeedCloudBackupClientCreates(t *testing.T) {
 	if c.ClientSecretHash != sha256Hex(nc.clientSecret) {
 		t.Errorf("ClientSecretHash = %q, want sha256 of the secret", c.ClientSecretHash)
 	}
-	if c.ClientSecret != nc.clientSecret {
-		t.Errorf("stored ClientSecret does not match the returned secret")
+	if c.ClientSecret != "" {
+		t.Errorf("stored ClientSecret = %q, want empty (hash-only)", c.ClientSecret)
 	}
 }
 
@@ -553,8 +551,8 @@ func TestSeedCloudBackupDeviceClientCreates(t *testing.T) {
 	if c.ClientSecretHash != sha256Hex(nc.clientSecret) {
 		t.Errorf("ClientSecretHash = %q, want sha256 of the secret", c.ClientSecretHash)
 	}
-	if c.ClientSecret != nc.clientSecret {
-		t.Errorf("stored ClientSecret does not match the returned secret")
+	if c.ClientSecret != "" {
+		t.Errorf("stored ClientSecret = %q, want empty (hash-only)", c.ClientSecret)
 	}
 }
 

@@ -1,6 +1,7 @@
 import { Page, APIRequestContext } from "@playwright/test";
 import * as OTPAuth from "otpauth";
 import { execSync } from "child_process";
+import fs from "fs";
 import path from "path";
 
 /** Base URL for all e2e requests. Set E2E_BASE_URL to point at an external server. */
@@ -138,10 +139,20 @@ export function getEmailVerifyToken(username: string): string {
 }
 
 /**
- * Read the plaintext client_secret for an OAuth client directly from the DB.
- * The secret is stored as plaintext only for display purposes (the hash is used for auth).
+ * Client secret for an OAuth client, for tests that authenticate as that client.
+ * Order: E2E_CLIENT_SECRET_<ID> env var → captured startup print
+ * (AM_DATA_DIR/client-secrets.json, written by global-setup) → legacy DB
+ * read (only works against an old server that still stores plaintext).
  */
 export function getOAuthClientSecret(clientID: string): string {
+  const envKey = "E2E_CLIENT_SECRET_" + clientID.replace(/-/g, "_").toUpperCase();
+  if (process.env[envKey]) return process.env[envKey]!;
+  const captured = path.join(process.env.AM_DATA_DIR!, "client-secrets.json");
+  if (fs.existsSync(captured)) {
+    const secrets = JSON.parse(fs.readFileSync(captured, "utf8")) as Record<string, string>;
+    if (secrets[clientID]) return secrets[clientID];
+  }
+  // Legacy fallback: pre-migration servers store the plaintext in the DB.
   return queryDB(`SELECT client_secret FROM oauth_clients WHERE client_id = '${clientID}'`);
 }
 

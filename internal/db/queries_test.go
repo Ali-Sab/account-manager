@@ -1,7 +1,10 @@
 package db
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -354,5 +357,93 @@ func TestDeleteOAuthRefreshTokensByUserExcludingClient(t *testing.T) {
 	}
 	if n := countOAuthRefreshTokens(t, db, "bob", "cloud-backup"); n != 1 {
 		t.Errorf("bob refresh tokens = %d, want 1 (other user untouched)", n)
+	}
+}
+
+// ─── Client secrets at rest ───────────────────────────────────────────────────
+
+func TestMigrateClearsNonExemptClientSecrets(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "am.db")
+	hash := func(s string) string {
+		h := sha256.Sum256([]byte(s))
+		return hex.EncodeToString(h[:])
+	}
+
+	db1, err := Open(path)
+	if err != nil {
+		t.Fatalf("first Open: %v", err)
+	}
+	if err := UpsertOAuthClient(db1, &OAuthClient{
+		ClientID:         "claude-mcp",
+		ClientSecretHash: hash("mcp-plain"),
+		ClientSecret:     "mcp-plain",
+		RedirectURIs:     []string{"https://claude.ai/api/mcp/auth_callback"},
+		Name:             "Claude",
+		Audience:         "mcp",
+	}); err != nil {
+		t.Fatalf("UpsertOAuthClient(claude-mcp): %v", err)
+	}
+	if err := UpsertOAuthClient(db1, &OAuthClient{
+		ClientID:         "cloud-backup",
+		ClientSecretHash: hash("cb-plain"),
+		ClientSecret:     "cb-plain",
+		RedirectURIs:     []string{"http://localhost:8085/backup/oauth/callback"},
+		Name:             "Cloud Backup",
+		Audience:         "cloud-backup",
+	}); err != nil {
+		t.Fatalf("UpsertOAuthClient(cloud-backup): %v", err)
+	}
+	if err := db1.Close(); err != nil {
+		t.Fatalf("close first DB: %v", err)
+	}
+
+	// Second open runs the erasure migration: cloud-backup is erased, claude-mcp kept.
+	db2, err := Open(path)
+	if err != nil {
+		t.Fatalf("second Open: %v", err)
+	}
+	mcp, err := GetOAuthClient(db2, "claude-mcp")
+	if err != nil || mcp == nil {
+		t.Fatalf("GetOAuthClient(claude-mcp): %v", err)
+	}
+	if mcp.ClientSecret != "mcp-plain" {
+		t.Errorf("claude-mcp ClientSecret = %q, want kept plaintext", mcp.ClientSecret)
+	}
+	if mcp.ClientSecretHash != hash("mcp-plain") {
+		t.Errorf("claude-mcp hash changed: %q", mcp.ClientSecretHash)
+	}
+	cb, err := GetOAuthClient(db2, "cloud-backup")
+	if err != nil || cb == nil {
+		t.Fatalf("GetOAuthClient(cloud-backup): %v", err)
+	}
+	if cb.ClientSecret != "" {
+		t.Errorf("cloud-backup ClientSecret = %q, want erased", cb.ClientSecret)
+	}
+	if cb.ClientSecretHash != hash("cb-plain") {
+		t.Errorf("cloud-backup hash changed: %q", cb.ClientSecretHash)
+	}
+
+	// Third open is a no-op: both rows read the same.
+	if err := db2.Close(); err != nil {
+		t.Fatalf("close second DB: %v", err)
+	}
+	db3, err := Open(path)
+	if err != nil {
+		t.Fatalf("third Open: %v", err)
+	}
+	defer db3.Close()
+	mcp3, err := GetOAuthClient(db3, "claude-mcp")
+	if err != nil || mcp3 == nil {
+		t.Fatalf("third GetOAuthClient(claude-mcp): %v", err)
+	}
+	if mcp3.ClientSecret != "mcp-plain" {
+		t.Errorf("claude-mcp ClientSecret after no-op open = %q, want kept plaintext", mcp3.ClientSecret)
+	}
+	cb3, err := GetOAuthClient(db3, "cloud-backup")
+	if err != nil || cb3 == nil {
+		t.Fatalf("third GetOAuthClient(cloud-backup): %v", err)
+	}
+	if cb3.ClientSecret != "" {
+		t.Errorf("cloud-backup ClientSecret after no-op open = %q, want erased", cb3.ClientSecret)
 	}
 }
