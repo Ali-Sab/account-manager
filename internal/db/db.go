@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
@@ -177,6 +178,11 @@ func migrate(db *sql.DB) error {
 	// on every restart and the scrub below would fire every time.
 	res, err := db.Exec(`UPDATE oauth_clients SET client_secret = '' WHERE client_id != 'claude-mcp' AND client_secret != ''`)
 	if err != nil {
+		if !retryableLock(err) {
+			// A corrupt or unreadable DB must fail startup: silently keeping
+			// plaintext would defeat the whole erasure.
+			return err
+		}
 		// A busy write lock must not fail startup: the UPDATE re-runs on the
 		// next start, so the plaintext is still erased eventually.
 		log.Printf("warn: erasing plaintext client_secret (will retry next start): %v", err)
@@ -240,6 +246,18 @@ func migrate(db *sql.DB) error {
 
 func isAlreadyExistsErr(err error) bool {
 	return err != nil && (strings.Contains(err.Error(), "duplicate column") || strings.Contains(err.Error(), "already exists"))
+}
+
+// retryableLock reports whether err is a transient SQLite busy (5) or locked
+// (6) error. Such an error can clear on its own, so the erasure UPDATE is
+// retried on the next start. Any other error (e.g. SQLITE_CORRUPT) must fail
+// db.Open rather than leave plaintext in place.
+func retryableLock(err error) bool {
+	var coder interface{ Code() int }
+	if errors.As(err, &coder) {
+		return coder.Code() == 5 || coder.Code() == 6 // SQLITE_BUSY, SQLITE_LOCKED
+	}
+	return false
 }
 
 // runErasedClientSecretScrub is a variable so tests can count scrub runs.

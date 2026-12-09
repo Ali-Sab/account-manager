@@ -2,8 +2,11 @@ package setup
 
 import (
 	"database/sql"
+	"io"
+	"os"
 	"reflect"
 	"regexp"
+	"strings"
 	"testing"
 
 	"account-manager/internal/db"
@@ -357,6 +360,55 @@ func TestEnsureInitializedSeedsAllClients(t *testing.T) {
 	}
 	if n := countClients(t, sqlDB); n != 8 {
 		t.Errorf("oauth_clients rows after second call = %d, want 8", n)
+	}
+}
+
+// captureStdout runs fn with os.Stdout redirected to a pipe and returns what
+// fn printed.
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	os.Stdout = w
+	fn()
+	if err := w.Close(); err != nil {
+		t.Fatalf("close pipe writer: %v", err)
+	}
+	os.Stdout = orig
+	out, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("read pipe: %v", err)
+	}
+	return string(out)
+}
+
+func TestEnsureInitializedClaudePortalMessages(t *testing.T) {
+	sqlDB := openTestDB(t)
+	dataDir := t.TempDir()
+	none := ClientURIs{}
+
+	first := captureStdout(t, func() {
+		if _, err := EnsureInitialized(dataDir, none, none, none, none, none, none, sqlDB); err != nil {
+			t.Fatalf("first EnsureInitialized: %v", err)
+		}
+	})
+	if !strings.Contains(first, "Claude Portal OAuth client created (secret not printed)") {
+		t.Errorf("first run stdout missing the claude-portal created message:\n%s", first)
+	}
+
+	second := captureStdout(t, func() {
+		if _, err := EnsureInitialized(dataDir, none, none, none, none, none, none, sqlDB); err != nil {
+			t.Fatalf("second EnsureInitialized: %v", err)
+		}
+	})
+	if !strings.Contains(second, "Claude Portal OAuth client already exists") {
+		t.Errorf("second run stdout missing the claude-portal already-exists message:\n%s", second)
+	}
+	if strings.Contains(second, "created (secret not printed)") {
+		t.Errorf("second run stdout claims the claude-portal client was created:\n%s", second)
 	}
 }
 

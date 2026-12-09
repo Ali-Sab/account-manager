@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -361,6 +362,33 @@ func TestDeleteOAuthRefreshTokensByUserExcludingClient(t *testing.T) {
 }
 
 // ─── Client secrets at rest ───────────────────────────────────────────────────
+
+// codeError is a synthetic SQLite error with a chosen result code, so
+// retryableLock can be tested without provoking a real lock.
+type codeError int
+
+func (e codeError) Error() string { return "synthetic sqlite error" }
+func (e codeError) Code() int     { return int(e) }
+
+func TestRetryableLock(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"busy", codeError(5), true},
+		{"locked", codeError(6), true},
+		{"other code", codeError(11), false},
+		{"generic", errors.New("database disk image is malformed"), false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := retryableLock(c.err); got != c.want {
+				t.Errorf("retryableLock(%v) = %v, want %v", c.err, got, c.want)
+			}
+		})
+	}
+}
 
 func TestMigrateClearsNonExemptClientSecrets(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "am.db")
