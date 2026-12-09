@@ -398,9 +398,19 @@ func TestMigrateClearsNonExemptClientSecrets(t *testing.T) {
 	}
 
 	// Second open runs the erasure migration: cloud-backup is erased, claude-mcp kept.
+	// Count scrub runs so the no-op third open is observable: dropping the
+	// AND client_secret != '' clause makes every open scrub, failing this.
+	origScrub := runErasedClientSecretScrub
+	scrubs := 0
+	runErasedClientSecretScrub = func(*sql.DB) { scrubs++ }
+	t.Cleanup(func() { runErasedClientSecretScrub = origScrub })
+
 	db2, err := Open(path)
 	if err != nil {
 		t.Fatalf("second Open: %v", err)
+	}
+	if scrubs != 1 {
+		t.Errorf("scrub runs after second Open = %d, want 1 (rows erased)", scrubs)
 	}
 	mcp, err := GetOAuthClient(db2, "claude-mcp")
 	if err != nil || mcp == nil {
@@ -423,7 +433,8 @@ func TestMigrateClearsNonExemptClientSecrets(t *testing.T) {
 		t.Errorf("cloud-backup hash changed: %q", cb.ClientSecretHash)
 	}
 
-	// Third open is a no-op: both rows read the same.
+	// Third open is a no-op: both rows read the same and nothing is erased,
+	// so the scrub must not run again.
 	if err := db2.Close(); err != nil {
 		t.Fatalf("close second DB: %v", err)
 	}
@@ -432,6 +443,9 @@ func TestMigrateClearsNonExemptClientSecrets(t *testing.T) {
 		t.Fatalf("third Open: %v", err)
 	}
 	defer db3.Close()
+	if scrubs != 1 {
+		t.Errorf("scrub runs after third Open = %d, want 1 (no-op open must not scrub)", scrubs)
+	}
 	mcp3, err := GetOAuthClient(db3, "claude-mcp")
 	if err != nil || mcp3 == nil {
 		t.Fatalf("third GetOAuthClient(claude-mcp): %v", err)

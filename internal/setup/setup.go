@@ -83,13 +83,18 @@ func EnsureInitialized(dataDir string, gamebacklog, serviceManager, choreChart, 
 		fmt.Println("[setup] Chore Chart OAuth client already exists, skipping")
 	}
 
-	if nc, err := seedClaudePortalClient(sqlDB, claudePortal); err != nil {
+	portalExisted := true
+	if existing, err := db.GetOAuthClient(sqlDB, "claude-portal"); err != nil {
+		return nil, fmt.Errorf("checking claude-portal client: %w", err)
+	} else if existing == nil {
+		portalExisted = false
+	}
+	if _, err := seedClaudePortalClient(sqlDB, claudePortal); err != nil {
 		return nil, fmt.Errorf("seeding claude-portal client: %w", err)
-	} else if nc != nil {
-		newCreds = append(newCreds, *nc)
-		fmt.Println("[setup] Claude Portal OAuth client created")
-	} else {
+	} else if portalExisted {
 		fmt.Println("[setup] Claude Portal OAuth client already exists, skipping")
+	} else {
+		fmt.Println("[setup] Claude Portal OAuth client created (secret not printed)")
 	}
 
 	if nc, err := seedPiHealthClient(sqlDB, piHealth); err != nil {

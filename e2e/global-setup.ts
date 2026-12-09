@@ -23,6 +23,8 @@ export default async function globalSetup() {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "am-e2e-"));
   global.__DATA_DIR__ = dataDir;
   process.env.AM_DATA_DIR = dataDir;
+  // E2E_PORT lets a run avoid the default port when something else holds it.
+  const port = process.env.E2E_PORT ?? "4001";
 
   // stdout (credential block) and stderr ("listening on") are two pipes with
   // no cross-stream ordering, so buffer both and resolve only when the
@@ -41,9 +43,9 @@ export default async function globalSetup() {
     const proc = spawn(cmd, cmdArgs, {
       env: {
         ...process.env,
-        PORT: "4001",
+        PORT: port,
         DATA_DIR: dataDir,
-        JWT_ISSUER: "http://localhost:4001",
+        JWT_ISSUER: "http://localhost:" + port,
         WEBAUTHN_RP_ID: "localhost",
         WEBAUTHN_RP_NAME: "Test",
         CSRF_SECRET: "e2e-csrf-secret",

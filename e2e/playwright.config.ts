@@ -15,7 +15,7 @@ export default defineConfig({
   workers: 1,
   reporter: "list",
   use: {
-    baseURL: "http://localhost:4001",
+    baseURL: process.env.E2E_BASE_URL ?? `http://localhost:${process.env.E2E_PORT ?? "4001"}`,
     trace: "on-first-retry",
   },
   globalSetup: "./global-setup.ts",

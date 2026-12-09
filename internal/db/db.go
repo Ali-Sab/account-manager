@@ -177,13 +177,14 @@ func migrate(db *sql.DB) error {
 	// on every restart and the scrub below would fire every time.
 	res, err := db.Exec(`UPDATE oauth_clients SET client_secret = '' WHERE client_id != 'claude-mcp' AND client_secret != ''`)
 	if err != nil {
-		return err
-	}
-	// Erased plaintext can survive in free pages and the WAL. Best-effort:
-	// runs only when this start actually erased something, and a busy live
-	// DB is logged, never allowed to fail db.Open.
-	if n, _ := res.RowsAffected(); n > 0 {
-		scrubErasedClientSecrets(db)
+		// A busy write lock must not fail startup: the UPDATE re-runs on the
+		// next start, so the plaintext is still erased eventually.
+		log.Printf("warn: erasing plaintext client_secret (will retry next start): %v", err)
+	} else if n, _ := res.RowsAffected(); n > 0 {
+		// Best-effort scrub: erased plaintext can survive in free pages and
+		// the WAL, but a busy live DB is logged, never allowed to fail db.Open.
+		log.Printf("erased plaintext client_secret from %d OAuth client row(s)", n)
+		runErasedClientSecretScrub(db)
 	}
 
 	// Migrate single-user credentials row → users table (upgrade path).
@@ -240,6 +241,9 @@ func migrate(db *sql.DB) error {
 func isAlreadyExistsErr(err error) bool {
 	return err != nil && (strings.Contains(err.Error(), "duplicate column") || strings.Contains(err.Error(), "already exists"))
 }
+
+// runErasedClientSecretScrub is a variable so tests can count scrub runs.
+var runErasedClientSecretScrub = scrubErasedClientSecrets
 
 // scrubErasedClientSecrets rewrites the DB file so erased client_secret
 // plaintext does not survive in free pages or the WAL. Best-effort by

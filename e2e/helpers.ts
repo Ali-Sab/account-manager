@@ -5,7 +5,7 @@ import fs from "fs";
 import path from "path";
 
 /** Base URL for all e2e requests. Set E2E_BASE_URL to point at an external server. */
-export const BASE = process.env.E2E_BASE_URL ?? "http://localhost:4001";
+export const BASE = process.env.E2E_BASE_URL ?? `http://localhost:${process.env.E2E_PORT ?? "4001"}`;
 
 /**
  * Redirect URI registered for the gamebacklog-web OAuth client.
