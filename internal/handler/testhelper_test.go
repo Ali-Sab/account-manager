@@ -100,6 +100,9 @@ func buildRouter(app *App) http.Handler {
 	r.Get("/token", app.TokenGET)
 	r.Post("/token", app.TokenPOST)
 	r.Post("/api/mcp-client", app.MCPClientInfo)
+	r.Route("/api", func(r chi.Router) {
+		r.Get(strings.TrimPrefix(SessionCheckPath, "/api"), app.SessionCheck)
+	})
 
 	return r
 }

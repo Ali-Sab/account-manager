@@ -28,6 +28,7 @@ internal/
     setup.go              — /api/setup/* routes + QR code
     webauthn.go           — /api/webauthn/* routes (go-webauthn/webauthn)
     oauth.go              — /authorize, /token, /.well-known/oauth-* (PKCE)
+    session.go            — GET /api/internal/session (session check for local services)
     jwks.go               — GET /.well-known/jwks.json
   setup/setup.go          — idempotent init: RSA key gen, DB migrations, OAuth client seeding
 src/                      — React CSR app
@@ -99,6 +100,18 @@ The `/authorize` endpoint skips the consent page for already-authenticated users
 2. `POST /api/auth/mfa` — TOTP check → sets `refreshToken` httpOnly cookie (30d), returns `accessToken` (1h)
 3. On subsequent loads: `POST /api/auth/refresh` (CSRF-protected) → returns fresh `accessToken`
 4. An account with no TOTP secret cannot pass a TOTP check. It signs in with a passkey, or with password plus a recovery code. Password reset by email needs a TOTP code.
+5. `/accounts/?return_to=<https address on this host, port 8444>` returns to that address after sign-in.
+
+## Session check
+
+`GET /api/internal/session` is for services on the same host that need to know who a browser is. It reads the `refreshToken` cookie and answers:
+
+- `200 {"admin":true}` — live session of the admin
+- `403` — signed in, not the admin
+- `401` — no valid session
+- `500` — the check could not be made
+
+The reverse proxy must not publish it.
 
 ## Rate limits
 

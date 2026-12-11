@@ -259,6 +259,18 @@ func SaveRefreshToken(db *sql.DB, token string, expiresAt int64, username string
 	return err
 }
 
+// SessionAdmin looks up the account of an unexpired browser session. found is false when there is no such session or account. err is a database failure.
+func SessionAdmin(db *sql.DB, token string) (isAdmin, found bool, err error) {
+	err = db.QueryRow("SELECT u.is_admin FROM refresh_tokens r JOIN users u ON u.username = r.username WHERE r.token = ? AND r.expires_at > ?", token, time.Now().UnixMilli()).Scan(&isAdmin)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	return isAdmin, true, nil
+}
+
 // ValidateRefreshToken returns the username and whether the token is valid.
 func ValidateRefreshToken(db *sql.DB, token string) (username string, ok bool) {
 	var exp int64

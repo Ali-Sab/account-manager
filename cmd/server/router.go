@@ -4,6 +4,7 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"strings"
 
 	"account-manager/internal/config"
 	"account-manager/internal/handler"
@@ -12,6 +13,21 @@ import (
 	"github.com/go-chi/chi/v5"
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
 )
+
+// logExcept is the request logger without path.
+// The check runs on every page load of services on this host.
+func logExcept(path string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		logged := chimiddleware.Logger(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == path {
+				next.ServeHTTP(w, r)
+				return
+			}
+			logged.ServeHTTP(w, r)
+		})
+	}
+}
 
 // newRouter wires all routes and sets app.Limits. Each call makes new limiters.
 func newRouter(app *handler.App, cfg *config.Config) http.Handler {
@@ -31,7 +47,7 @@ func newRouter(app *handler.App, cfg *config.Config) http.Handler {
 	// ─── Router ───────────────────────────────────────────────────────────────
 	r := chi.NewRouter()
 	r.Use(middleware.ClientIP)
-	r.Use(chimiddleware.Logger)
+	r.Use(logExcept(handler.SessionCheckPath))
 	r.Use(chimiddleware.Recoverer)
 
 	// ── OAuth & discovery routes (root-level) ────────────────────────────────
@@ -62,6 +78,8 @@ func newRouter(app *handler.App, cfg *config.Config) http.Handler {
 	r.Route("/api", func(r chi.Router) {
 		// Internal service-to-service
 		r.Post("/mcp-client", app.MCPClientInfo)
+		// Local services only: the reverse proxy must not publish it.
+		r.Get(strings.TrimPrefix(handler.SessionCheckPath, "/api"), app.SessionCheck)
 
 		// Setup (first-run only)
 		r.Get("/setup/status", app.SetupStatus)

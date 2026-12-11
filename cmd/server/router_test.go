@@ -12,11 +12,14 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"account-manager/internal/config"
 	"account-manager/internal/db"
 	"account-manager/internal/handler"
 	"account-manager/internal/keys"
+
+	chimiddleware "github.com/go-chi/chi/v5/middleware"
 )
 
 // Generated once: RSA key generation is slow, and every test can use the same key.
@@ -268,5 +271,101 @@ func TestSecondFactorMax(t *testing.T) {
 		if got := secondFactorMax(in); got != want {
 			t.Errorf("secondFactorMax(%d): want %d, got %d", in, want, got)
 		}
+	}
+}
+
+func TestRouter_SessionCheckRepeated401(t *testing.T) {
+	_, router := newTestRouterApp(t, 2)
+	for i := 0; i < 5; i++ {
+		w := send(router, http.MethodGet, handler.SessionCheckPath, "", proxyPeer, from("203.0.113.9"))
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("request %d: want 401, got %d", i+1, w.Code)
+		}
+	}
+}
+
+func TestRouter_SessionCheckPostRejected(t *testing.T) {
+	_, router := newTestRouterApp(t, 2)
+	w := send(router, http.MethodPost, handler.SessionCheckPath, "", proxyPeer, nil)
+	if w.Code == http.StatusOK {
+		t.Fatalf("POST returned 200")
+	}
+}
+
+func seedAdminSession(t *testing.T, app *handler.App, token string) {
+	t.Helper()
+	u := &db.User{Username: "root", Email: "root@example.test", Hash: "h", Salt: "s", IsAdmin: true, CreatedAt: 1}
+	if err := db.CreateUser(app.DB, u); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if err := db.SaveRefreshToken(app.DB, token, time.Now().Add(time.Hour).UnixMilli(), u.Username); err != nil {
+		t.Fatalf("SaveRefreshToken: %v", err)
+	}
+}
+
+func TestRouter_SessionCheckAdmin200(t *testing.T) {
+	app, router := newTestRouterApp(t, 2)
+	seedAdminSession(t, app, "admin-token")
+	w := send(router, http.MethodGet, handler.SessionCheckPath, "", proxyPeer, map[string]string{"Cookie": "refreshToken=admin-token"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d (body %q)", w.Code, w.Body.String())
+	}
+}
+
+func TestRouter_SessionCheckTrailingSlash404(t *testing.T) {
+	app, router := newTestRouterApp(t, 2)
+	seedAdminSession(t, app, "admin-token")
+	w := send(router, http.MethodGet, handler.SessionCheckPath+"/", "", proxyPeer, map[string]string{"Cookie": "refreshToken=admin-token"})
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("want 404, got %d", w.Code)
+	}
+}
+
+func TestRouter_LogSkipsSessionPath(t *testing.T) {
+	old := chimiddleware.DefaultLogger
+	defer func() { chimiddleware.DefaultLogger = old }()
+	var logged []string
+	chimiddleware.DefaultLogger = func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			logged = append(logged, r.URL.Path)
+			next.ServeHTTP(w, r)
+		})
+	}
+	_, router := newTestRouterApp(t, 5)
+	send(router, http.MethodGet, handler.SessionCheckPath, "", proxyPeer, nil)
+	login(router, proxyPeer, from("203.0.113.7"))
+	if strings.Join(logged, ",") != "/api/auth/login" {
+		t.Errorf("logged paths: want only /api/auth/login, got %v", logged)
+	}
+}
+
+func TestLogExcept_SkipsOnlyThePath(t *testing.T) {
+	old := chimiddleware.DefaultLogger
+	defer func() { chimiddleware.DefaultLogger = old }()
+	var logged []string
+	chimiddleware.DefaultLogger = func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			logged = append(logged, r.URL.Path)
+			next.ServeHTTP(w, r)
+		})
+	}
+	served := 0
+	h := logExcept(handler.SessionCheckPath)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		served++
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	for _, p := range []string{handler.SessionCheckPath, "/api/auth/login", handler.SessionCheckPath + "/", "/api/internal/other"} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, p, nil))
+		if w.Code != http.StatusNoContent {
+			t.Fatalf("%s: handler not reached, status %d", p, w.Code)
+		}
+	}
+	if served != 4 {
+		t.Errorf("next served %d times, want 4", served)
+	}
+	want := []string{"/api/auth/login", handler.SessionCheckPath + "/", "/api/internal/other"}
+	if strings.Join(logged, ",") != strings.Join(want, ",") {
+		t.Errorf("logged paths: want %v, got %v", want, logged)
 	}
 }

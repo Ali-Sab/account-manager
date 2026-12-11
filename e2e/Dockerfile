@@ -21,8 +21,9 @@ COPY --from=go-builder /app/account-manager-bin ./account-manager-bin
 COPY package*.json ./
 RUN npm ci
 
-# Test files only — src/ and dist/ are not needed for API-level tests.
+# Test files and src/returnTo.ts only (the spec imports it); the rest of src/ and dist/ are not needed for API-level tests.
 COPY e2e/ ./e2e/
+COPY src/returnTo.ts ./src/returnTo.ts
 
 # Tell global-setup to run the binary directly instead of "go run ./cmd/server".
 ENV E2E_SERVER_BIN=/app/account-manager-bin
