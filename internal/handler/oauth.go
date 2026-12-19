@@ -88,49 +88,161 @@ var authorizePageTmpl = template.Must(template.New("auth").Parse(`<!DOCTYPE html
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>Authorize — Account Manager</title>
   <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #0a0e19;
+      --panel: rgba(255, 255, 255, .06);
+      --line: rgba(255, 255, 255, .12);
+      --control-line: #5b6780;
+      --input-bg: rgba(255, 255, 255, .04);
+      --text: #eef2fb;
+      --muted: #98a3b8;
+      --accent: #8b5cf6;
+      --accent-text: #a78bfa;
+      --accent-2: #22d3ee;
+      --on-accent: #12091f;
+      --red: #fb7185;
+      --shadow: none;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f7f5f0;
+        --panel: #fffdf9;
+        --line: #e6decf;
+        --control-line: #8f8573;
+        --input-bg: #ffffff;
+        --text: #28241d;
+        --muted: #6e6658;
+        --accent: #6b5bd6;
+        --accent-text: #6b5bd6;
+        --accent-2: #8f82ea;
+        --on-accent: #ffffff;
+        --red: #b23b2e;
+        --shadow: 0 18px 40px -20px rgba(40, 36, 29, .35);
+      }
+    }
     *, *::before, *::after { box-sizing: border-box; }
-    body { font-family: system-ui, sans-serif; max-width: 400px; margin: 80px auto; padding: 0 20px; color: #1a1a1a; }
-    h1 { font-size: 1.2rem; margin-bottom: 0.4rem; }
-    p  { color: #555; margin: 0 0 1.5rem; font-size: 0.95rem; }
-    label { display: block; font-size: 0.85rem; color: #374151; margin-bottom: 4px; }
-    input[type=password], input[type=text] { width: 100%; padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 1rem; margin-bottom: 12px; }
-    input:focus { outline: 2px solid #2563eb; border-color: transparent; }
-    .actions { display: flex; gap: 10px; margin-top: 4px; }
-    button { padding: 9px 22px; border-radius: 6px; border: none; font-size: 0.95rem; cursor: pointer; }
-    .allow { background: #2563eb; color: #fff; flex: 1; }
-    .allow:hover { background: #1d4ed8; }
-    .deny  { background: #f3f4f6; color: #374151; }
-    .deny:hover { background: #e5e7eb; }
-    .back  { display: block; margin-top: 16px; text-align: center; font-size: 0.85rem; color: #6b7280; text-decoration: none; }
-    .back:hover { color: #374151; }
-    .error { color: #dc2626; font-size: 0.85rem; margin-bottom: 12px; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      padding: 32px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
+      font-size: 15px;
+      line-height: 1.5;
+      color: var(--text);
+      background:
+        radial-gradient(90% 70% at 8% -12%, color-mix(in srgb, var(--accent) 30%, transparent), transparent 60%),
+        radial-gradient(80% 60% at 102% 4%, color-mix(in srgb, var(--accent-2) 22%, transparent), transparent 58%),
+        radial-gradient(70% 60% at 50% 112%, color-mix(in srgb, var(--accent) 18%, transparent), transparent 62%),
+        var(--bg);
+    }
+    .card {
+      width: 100%;
+      max-width: 410px;
+      padding: 36px 32px;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 18px;
+      box-shadow: var(--shadow);
+    }
+    .brand {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: .14em;
+      text-transform: uppercase;
+      color: var(--accent-text);
+      margin-bottom: 10px;
+    }
+    h1 { margin: 0 0 10px; font-size: 22px; font-weight: 500; letter-spacing: -.02em; }
+    .consent { margin: 0 0 22px; font-size: 13.5px; color: var(--muted); }
+    .consent strong { color: var(--text); font-weight: 500; }
+    .field { margin-bottom: 14px; }
+    label { display: block; margin-bottom: 6px; font-size: 12px; font-weight: 500; color: var(--muted); }
+    input[type=text], input[type=password] {
+      width: 100%;
+      padding: 10px 12px;
+      font: inherit;
+      font-size: 15px;
+      color: var(--text);
+      background: var(--input-bg);
+      border: 1px solid var(--control-line);
+      border-radius: 8px;
+    }
+    input[type=text]:focus-visible, input[type=password]:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+      border-color: transparent;
+    }
+    .hint { margin-top: 6px; font-size: 12px; color: var(--muted); }
+    .actions { display: flex; gap: 8px; margin-top: 20px; }
+    button {
+      min-height: 44px;
+      padding: 0 18px;
+      font: inherit;
+      font-size: 14px;
+      font-weight: 500;
+      border: 1px solid transparent;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .allow { flex: 1; background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+    .allow:hover { filter: brightness(1.08); }
+    .deny { background: transparent; border-color: var(--control-line); color: var(--muted); }
+    .deny:hover { color: var(--text); }
+    .error {
+      margin: 0 0 16px;
+      padding: 9px 12px;
+      font-size: 13px;
+      color: var(--red);
+      background: color-mix(in srgb, var(--red) 12%, transparent);
+      border: 1px solid color-mix(in srgb, var(--red) 35%, transparent);
+      border-radius: 8px;
+    }
+    .back { display: block; margin-top: 20px; text-align: center; font-size: 13px; color: var(--muted); text-decoration: none; }
+    .back:hover { color: var(--text); }
+    .back:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
   </style>
 </head>
 <body>
-  <h1>Authorize <strong>{{.ClientName}}</strong></h1>
-  <p>This will allow <strong>{{.ClientName}}</strong> to access your account on your behalf.</p>
-  {{if .ErrorMsg}}<div class="error">{{.ErrorMsg}}</div>{{end}}
-  <form method="POST" action="authorize">
-    <input type="hidden" name="client_id"             value="{{.ClientID}}">
-    <input type="hidden" name="redirect_uri"          value="{{.RedirectURI}}">
-    <input type="hidden" name="code_challenge"        value="{{.CodeChallenge}}">
-    <input type="hidden" name="code_challenge_method" value="{{.CodeChallengeMethod}}">
-    <input type="hidden" name="state"                 value="{{.State}}">
-    <label for="username">Username</label>
-    <input type="text" id="username" name="username" autocomplete="username" required>
-    <label for="password">Password</label>
-    <input type="password" id="password" name="password" autocomplete="current-password" required>
-    <label for="totp">2FA code</label>
-    <input type="text" id="totp" name="totp" inputmode="numeric" maxlength="6" autocomplete="one-time-code" required>
-    <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
-    <div class="actions">
-      <button type="submit" name="decision" value="allow" class="allow">Log in &amp; Allow</button>
-      <button type="submit" name="decision" value="deny"  class="deny">Deny</button>
-    </div>
-  </form>
-  <a href="/" class="back">← Back to home</a>
+  <main class="card">
+    <div class="brand">ACCOUNT MANAGER</div>
+    <h1>Authorize {{.ClientName}}</h1>
+    <p class="consent">This will allow <strong>{{.ClientName}}</strong> to use your homelab account. You'll return to the app when you're done.</p>
+    {{if .ErrorMsg}}<div class="error" role="alert">{{.ErrorMsg}}</div>{{end}}
+    <form method="POST" action="authorize">
+      <input type="hidden" name="client_id"             value="{{.ClientID}}">
+      <input type="hidden" name="redirect_uri"          value="{{.RedirectURI}}">
+      <input type="hidden" name="code_challenge"        value="{{.CodeChallenge}}">
+      <input type="hidden" name="code_challenge_method" value="{{.CodeChallengeMethod}}">
+      <input type="hidden" name="state"                 value="{{.State}}">
+      <div class="field">
+        <label for="username">Username</label>
+        <input type="text" id="username" name="username" autocomplete="username" required>
+      </div>
+      <div class="field">
+        <label for="password">Password</label>
+        <input type="password" id="password" name="password" autocomplete="current-password" required>
+      </div>
+      <div class="field">
+        <label for="totp">Authenticator code</label>
+        <input type="text" id="totp" name="totp" inputmode="numeric" maxlength="6" autocomplete="one-time-code" required>
+        <div class="hint">6 digits from your authenticator app</div>
+      </div>
+      <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
+      <div class="actions">
+        <button type="submit" name="decision" value="allow" class="allow">Log in &amp; Allow</button>
+        <button type="submit" name="decision" value="deny"  class="deny">Deny</button>
+      </div>
+    </form>
+    <a href="/" class="back">← Back to home</a>
+  </main>
 </body>
 </html>`))
 
