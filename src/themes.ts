@@ -67,6 +67,10 @@ function applyTheme(id: string) {
   if (!p) return;
   document.documentElement.dataset.theme = p.family;
   document.documentElement.dataset.scheme = p.scheme;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) {
+    meta.setAttribute("content", p.family === "aurora" ? "#0a0e19" : p.scheme === "forest" ? "#f5faf5" : "#f7f5f0");
+  }
 }
 
 // Ensure the DOM matches the store after React mounts (the pre-paint script already agrees).

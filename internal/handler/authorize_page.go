@@ -109,6 +109,8 @@ const authorizePageHTML = `<!DOCTYPE html>
     }
     document.documentElement.dataset.theme = family;
     document.documentElement.dataset.scheme = scheme;
+    var meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content", family === "aurora" ? "#0a0e19" : scheme === "forest" ? "#f5faf5" : "#f7f5f0");
   } catch (e) {}
 })();
 </script>

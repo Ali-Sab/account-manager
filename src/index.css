@@ -227,10 +227,10 @@ main { outline: none; }
   cursor: pointer;
   transition: background .15s ease, border-color .15s ease, color .15s ease;
 }
-.pill:hover { border-color: var(--border-strong); }
+@media (hover: hover) and (pointer: fine) { .pill:hover { border-color: var(--border-strong); } }
 .pill[aria-expanded="true"] { border-color: var(--ring); color: var(--text); }
 .pill-quiet { background: transparent; }
-.pill-danger:hover { border-color: color-mix(in srgb, var(--danger) 55%, transparent); color: var(--danger); }
+@media (hover: hover) and (pointer: fine) { .pill-danger:hover { border-color: color-mix(in srgb, var(--danger) 55%, transparent); color: var(--danger); } }
 
 /* ---------- Theme picker (same 2-gallery pattern as the family apps) ---------- */
 .theme-picker { position: relative; flex: none; }
@@ -253,7 +253,7 @@ main { outline: none; }
   background: var(--panel-2); color: var(--text); text-align: left; cursor: pointer;
   transition: border-color .15s ease, box-shadow .15s ease;
 }
-.theme-card:hover { border-color: var(--border-strong); }
+@media (hover: hover) and (pointer: fine) { .theme-card:hover { border-color: var(--border-strong); } }
 .theme-card[aria-pressed="true"] { border-color: var(--ring); box-shadow: 0 0 0 2px var(--ring); }
 .tp {
   display: flex; flex-direction: column; justify-content: space-between; gap: 5px;
@@ -272,7 +272,7 @@ main { outline: none; }
   background: var(--panel-2); color: var(--text); text-align: left; cursor: pointer;
   transition: border-color .15s ease, box-shadow .15s ease;
 }
-.swatch:hover { border-color: var(--border-strong); }
+@media (hover: hover) and (pointer: fine) { .swatch:hover { border-color: var(--border-strong); } }
 .swatch[aria-pressed="true"] { border-color: var(--ring); box-shadow: 0 0 0 2px var(--ring); }
 .sw-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 550; }
 .sw-dots { display: flex; flex: none; }
@@ -390,7 +390,7 @@ main { outline: none; }
   border: 0; background: transparent; border-radius: 8px;
   font-size: 12.5px; font-weight: 550; color: var(--muted); cursor: pointer;
 }
-.backlink:hover { color: var(--text); }
+@media (hover: hover) and (pointer: fine) { .backlink:hover { color: var(--text); } }
 .backlink svg { opacity: .8; }
 
 /* ---------- Fields ---------- */
@@ -413,7 +413,7 @@ main { outline: none; }
 [data-theme="paper"] .input { background: #fff; }
 [data-theme="paper"][data-scheme="forest"] .input { background: #fff; }
 .input::placeholder { color: var(--muted); opacity: .72; }
-.input:hover { border-color: var(--border-strong); }
+@media (hover: hover) and (pointer: fine) { .input:hover { border-color: var(--border-strong); } }
 .input:focus-visible, .input:focus {
   outline: 2px solid var(--ring); outline-offset: 1px; border-color: transparent;
 }
@@ -433,7 +433,7 @@ main { outline: none; }
   background: transparent; color: var(--accent-text);
   font-size: 12px; font-weight: 600; cursor: pointer;
 }
-.reveal:hover { background: var(--tint-soft); }
+@media (hover: hover) and (pointer: fine) { .reveal:hover { background: var(--tint-soft); } }
 .hint { margin-top: 6px; font-size: 12.5px; line-height: 1.45; color: var(--muted); }
 .hint strong { color: var(--text); font-weight: 550; }
 .linkbtn {
@@ -442,9 +442,9 @@ main { outline: none; }
   text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--accent-text) 45%, transparent);
   text-underline-offset: 2px; border-radius: 4px;
 }
-.linkbtn:hover { text-decoration-color: currentColor; }
+@media (hover: hover) and (pointer: fine) { .linkbtn:hover { text-decoration-color: currentColor; } }
 .link { color: var(--accent-text); text-decoration: underline; text-underline-offset: 2px; text-decoration-color: color-mix(in srgb, var(--accent-text) 45%, transparent); }
-.link:hover { text-decoration-color: currentColor; }
+@media (hover: hover) and (pointer: fine) { .link:hover { text-decoration-color: currentColor; } }
 
 /* ---------- Buttons ---------- */
 .btn {
@@ -461,26 +461,26 @@ main { outline: none; }
   background: var(--fill); color: var(--on-fill); border-color: transparent;
   box-shadow: var(--glow);
 }
-.btn-primary:hover:not(:disabled) { filter: brightness(1.06); }
+@media (hover: hover) and (pointer: fine) { .btn-primary:hover:not(:disabled) { filter: brightness(1.06); } }
 .btn-primary:disabled { opacity: .55; cursor: not-allowed; box-shadow: none; filter: none; }
 .btn-quiet {
   background: transparent; border-color: var(--line-control); color: var(--text);
 }
-.btn-quiet:hover:not(:disabled) { background: var(--tint-soft); }
+@media (hover: hover) and (pointer: fine) { .btn-quiet:hover:not(:disabled) { background: var(--tint-soft); } }
 .btn-quiet:disabled { opacity: .5; cursor: not-allowed; }
 .btn-danger {
   background: transparent; border-color: color-mix(in srgb, var(--danger) 55%, transparent); color: var(--danger);
 }
-.btn-danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 10%, transparent); }
+@media (hover: hover) and (pointer: fine) { .btn-danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 10%, transparent); } }
 .btn-danger-fill { background: var(--danger); color: var(--on-danger); border-color: var(--danger); }
-.btn-danger-fill:hover:not(:disabled) { filter: brightness(1.05); }
+@media (hover: hover) and (pointer: fine) { .btn-danger-fill:hover:not(:disabled) { filter: brightness(1.05); } }
 .btn-danger-fill:disabled, .btn-danger:disabled { opacity: .5; cursor: not-allowed; }
 .btn-full { display: flex; width: 100%; }
 .btn-sm { height: 36px; padding: 0 12px; font-size: 12.5px; font-weight: 550; }
 .btn-text { height: 36px; padding: 0 8px; border: 0; background: transparent; color: var(--muted); font-size: 12.5px; font-weight: 550; }
-.btn-text:hover { color: var(--text); }
+@media (hover: hover) and (pointer: fine) { .btn-text:hover { color: var(--text); } }
 .btn-ghost-danger { height: 36px; padding: 0 10px; border: 0; background: transparent; color: var(--muted); font-size: 12.5px; font-weight: 550; }
-.btn-ghost-danger:hover:not(:disabled) { color: var(--danger); background: color-mix(in srgb, var(--danger) 10%, transparent); }
+@media (hover: hover) and (pointer: fine) { .btn-ghost-danger:hover:not(:disabled) { color: var(--danger); background: color-mix(in srgb, var(--danger) 10%, transparent); } }
 .btn-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .btn-row .grow { flex: 1 1 auto; }
 .btn-stack { display: grid; gap: 10px; }
@@ -587,7 +587,7 @@ main { outline: none; }
   border: 1px solid var(--line-control); background: transparent; color: var(--text);
   font-size: 12px; font-weight: 550; cursor: pointer; white-space: nowrap;
 }
-.copybtn:hover { background: var(--tint-soft); }
+@media (hover: hover) and (pointer: fine) { .copybtn:hover { background: var(--tint-soft); } }
 .copybtn svg { width: 14px; height: 14px; }
 .copybtn span { display: inline-block; min-width: 3.6em; text-align: left; }
 .copybtn.done { border-color: color-mix(in srgb, var(--ok) 55%, transparent); color: var(--text); }
@@ -620,7 +620,7 @@ main { outline: none; }
   font-size: 12px; color: var(--muted);
 }
 .foot a { display: inline-flex; align-items: center; gap: 5px; min-height: 32px; color: var(--muted); text-decoration: none; border-radius: 6px; padding: 0 4px; }
-.foot a:hover { color: var(--text); }
+@media (hover: hover) and (pointer: fine) { .foot a:hover { color: var(--text); } }
 .foot .sep { opacity: .6; }
 
 /* ---------- Account page ---------- */
@@ -647,7 +647,7 @@ main { outline: none; }
   border: 0; border-top: 1px solid var(--border); background: transparent; text-align: left;
   color: var(--text); text-decoration: none; border-radius: 8px; cursor: pointer;
 }
-.way:hover { background: var(--tint-soft); }
+@media (hover: hover) and (pointer: fine) { .way:hover { background: var(--tint-soft); } }
 .way:first-of-type { border-top: 0; }
 .way .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); margin-left: 2px; }
 .way .dot.ok { background: var(--ok); }
@@ -656,7 +656,7 @@ main { outline: none; }
 .way .wl { display: block; font-size: 12.5px; font-weight: 550; color: var(--text); line-height: 1.3; }
 .way .wv { display: block; font-size: 12px; color: var(--muted); line-height: 1.35; overflow-wrap: anywhere; }
 .way .wa { color: var(--muted); display: inline-flex; }
-.way:hover .wa { color: var(--text); }
+@media (hover: hover) and (pointer: fine) { .way:hover .wa { color: var(--text); } }
 .ways-load { display: grid; gap: 10px; padding: 6px 4px 8px; }
 
 .maincol { display: grid; gap: 14px; min-width: 0; }

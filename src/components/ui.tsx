@@ -17,8 +17,8 @@ export function Spinner() {
   return <span className="spinner" aria-hidden="true" />;
 }
 
-export function LoadBar({ label }: { label?: string }) {
-  return <div className="loadbar" aria-hidden="true" role={label ? "status" : undefined} aria-label={label} />;
+export function LoadBar() {
+  return <div className="loadbar" aria-hidden="true" />;
 }
 
 export function Mark() {
@@ -101,10 +101,12 @@ export function StepRow({
           <IconArrowLeft />{backText}
         </button>
       ) : <span />}
-      <span className="stepline" aria-label={`Step ${step} of ${total}`}>
-        <span className="stepbar" aria-hidden="true">{bars}</span>
-        {label || `Step ${step} of ${total}`}
-      </span>
+      {total > 0 ? (
+        <span className="stepline" aria-label={`Step ${step} of ${total}`}>
+          <span className="stepbar" aria-hidden="true">{bars}</span>
+          {label || `Step ${step} of ${total}`}
+        </span>
+      ) : label ? <span className="stepline">{label}</span> : <span />}
     </div>
   );
 }

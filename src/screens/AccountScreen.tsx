@@ -138,7 +138,11 @@ export function AccountScreen() {
       api("GET", "/api/auth/me"),
       api("GET", "/api/auth/email/pending"),
     ]);
-    if (meData.error || typeof meData.username !== "string") {
+    if (
+      meData.error || typeof meData.username !== "string" ||
+      !Array.isArray(pkData) || typeof rcData.remaining !== "number" ||
+      (pendingData && (pendingData as { error?: string }).error)
+    ) {
       setLoadFailed(true);
       setLoading(false);
       return;

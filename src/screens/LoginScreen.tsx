@@ -253,12 +253,12 @@ export function LoginScreen() {
 
   if (returning) {
     card = (
-      <>
+      <div role="status">
         <h2>Signing you in</h2>
         <p className="sub">You’re signed in. Taking you back to the app that sent you here…</p>
         <p className="fine"><span className="mono">{target}</span></p>
-        <div className="mt-16"><LoadBar label="Returning to the app" /></div>
-      </>
+        <div className="mt-16"><LoadBar /></div>
+      </div>
     );
   } else if (step === "forgot-sent") {
     card = (
@@ -278,7 +278,7 @@ export function LoginScreen() {
   } else if (step === "forgot") {
     card = (
       <>
-        <StepRow step={1} total={1} back={goStep1} backText="Back to sign in" label="Reset password" />
+        <StepRow step={0} total={0} back={goStep1} backText="Back to sign in" label="Reset password" />
         <h2>Reset your password</h2>
         <p className="sub">
           Enter the email address on your account. If it matches, we’ll send a link that resets your password. The link works once and expires in 1 hour.
