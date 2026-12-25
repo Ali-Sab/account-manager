@@ -65,6 +65,8 @@ func TestOAuthAuthorizationServer(t *testing.T) {
 	}
 }
 
+const authorizeWrongTOTPText = "That code didn’t work. Codes change every 30 seconds — try the current one."
+
 func TestAuthorizeGET_NoSession_ShowsConsent(t *testing.T) {
 	app := newTestApp(t)
 	router := buildRouter(app)
@@ -358,8 +360,8 @@ func TestAuthorizePOST_WrongTOTP(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Errorf("want 200 (re-render), got %d", w.Code)
 	}
-	if !strings.Contains(w.Body.String(), "2FA") {
-		t.Error("expected 2FA error message in re-rendered form")
+	if !strings.Contains(w.Body.String(), authorizeWrongTOTPText) {
+		t.Error("expected authenticator code error message in re-rendered form")
 	}
 }
 

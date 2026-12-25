@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
+import { AuthShell, Doorplate } from "../components/AuthShell";
+import { Alert, LoadBar } from "../components/ui";
 
 interface Props {
   token: string;
@@ -8,8 +10,8 @@ interface Props {
 
 export function EmailVerifyScreen({ token, onDone }: Props) {
   const [status, setStatus] = useState<"loading" | "ok" | "error">("loading");
-  const [email, setEmail]   = useState("");
-  const [error, setError]   = useState("");
+  const [email, setEmail] = useState("");
+  const [error, setError] = useState("");
 
   useEffect(() => {
     api("GET", `/api/auth/email/verify?token=${encodeURIComponent(token)}`, undefined, false).then(data => {
@@ -23,35 +25,43 @@ export function EmailVerifyScreen({ token, onDone }: Props) {
     });
   }, [token]);
 
-  return (
-    <div className="screen">
-      <div className="screen-box">
-        <div className="screen-tag">ACCOUNT MANAGER</div>
-        {status === "loading" && (
-          <div style={{ display: "flex", justifyContent: "center", margin: "32px 0" }}>
-            <div className="spinner" />
-          </div>
-        )}
-        {status === "ok" && (
-          <>
-            <div className="screen-title">Email verified</div>
-            <p style={{ fontSize: 13, color: "var(--muted)", marginBottom: 20 }}>
-              <strong>{email}</strong> has been saved to your account.
-            </p>
-            <button className="btn btn-gold" onClick={onDone}>Continue</button>
-          </>
-        )}
-        {status === "error" && (
-          <>
-            <div className="screen-title">Verification failed</div>
-            <div className="error-msg" style={{ marginBottom: 16 }}>{error}</div>
-            <p style={{ fontSize: 13, color: "var(--muted)", marginBottom: 20 }}>
-              The link may have expired or already been used. You can request a new one from Account Settings.
-            </p>
-            <button className="btn btn-ghost" onClick={onDone}>Continue</button>
-          </>
-        )}
+  const plate = (
+    <Doorplate
+      title="Confirm your email"
+      lede="One click adds your email address to your account. It is used only for password reset links."
+    />
+  );
+
+  let card: React.ReactNode;
+  if (status === "loading") {
+    card = (
+      <div role="status" aria-live="polite">
+        <h2>Checking your link…</h2>
+        <p className="sub">This takes a second.</p>
+        <LoadBar />
       </div>
-    </div>
+    );
+  } else if (status === "error") {
+    card = (
+      <>
+        <h2>This link didn’t work</h2>
+        <Alert kind="danger" id="form-alert">{error}</Alert>
+        <p className="sub">You can send a new link from Account Settings.</p>
+        <button type="button" className="btn btn-primary btn-full" onClick={onDone}>Continue to account</button>
+      </>
+    );
+  } else {
+    card = (
+      <>
+        <Alert kind="ok">Email verified</Alert>
+        <h2>{email}</h2>
+        <p className="sub">This address is now on your account. Password reset links will go here.</p>
+        <button type="button" className="btn btn-primary btn-full" onClick={onDone}>Continue to account</button>
+      </>
+    );
+  }
+
+  return (
+    <AuthShell documentTitle="Confirm email — Homelab" plate={plate} card={card} cardLabel="Email verification" />
   );
 }

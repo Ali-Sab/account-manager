@@ -1,40 +1,34 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { useAuth } from "../context/AuthContext";
+import { AuthShell, Doorplate } from "../components/AuthShell";
+import {
+  ConfirmField, ConfirmStep, ConfirmValues, DoneStep, QrStep,
+  createEmptyConfirm, validateConfirm,
+} from "../components/Wizard";
+import { mapSetupCodeError } from "../errors";
 
 type Step = "secret" | "confirm" | "done";
 
-function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) {
-  const [copied, setCopied] = useState(false);
-  function copy() {
-    navigator.clipboard.writeText(text).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    });
-  }
-  return (
-    <button className="btn btn-ghost btn-sm" onClick={copy}>
-      {copied ? "Copied!" : label}
-    </button>
-  );
-}
-
 export function SetupScreen() {
   const { reboot } = useAuth();
-  const [step, setStep]           = useState<Step>("secret");
-  const [secret, setSecret]       = useState("");
+  const [step, setStep] = useState<Step>("secret");
+  const [secret, setSecret] = useState("");
   const [formatted, setFormatted] = useState("");
-  const [qrUrl, setQrUrl]         = useState("");
-  const [username, setUsername]   = useState("");
-  const [email, setEmail]         = useState("");
-  const [password, setPassword]   = useState("");
-  const [password2, setPassword2] = useState("");
-  const [totpCode, setTotpCode]   = useState("");
-  const [recoveryCodes, setRecoveryCodes]   = useState<string[]>([]);
-  const [emailPending, setEmailPending]     = useState(false);
-  const [error, setError]         = useState("");
-  const [loading, setLoading]     = useState(false);
+  const [qrUrl, setQrUrl] = useState("");
+  const [values, setValues] = useState<ConfirmValues>(createEmptyConfirm());
+  const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
+  const [emailPending, setEmailPending] = useState(false);
+  const [error, setError] = useState("");
+  const [errorField, setErrorField] = useState<ConfirmField>(null);
+  const [loading, setLoading] = useState(false);
   const submittingRef = useRef(false);
+  const loadingRef = useRef(false);
+  loadingRef.current = loading;
+  const valuesRef = useRef(values);
+  valuesRef.current = values;
+  const stepRef = useRef(step);
+  stepRef.current = step;
 
   useEffect(() => {
     api("GET", "/api/setup/secret", undefined, false).then(data => {
@@ -46,18 +40,28 @@ export function SetupScreen() {
     });
   }, []);
 
-  async function submitSetup(code = totpCode) {
+  async function submitSetup(code = valuesRef.current.totpCode) {
     if (submittingRef.current) return;
+    const v = { ...valuesRef.current, totpCode: code };
+    const invalid = validateConfirm(v);
+    if (invalid) {
+      setError(invalid.error);
+      setErrorField(invalid.field);
+      return;
+    }
     setError("");
-    if (!username.trim()) return setError("Username required");
-    if (password.length < 12) return setError("Password must be at least 12 characters");
-    if (password !== password2) return setError("Passwords do not match");
-    if (!code) return setError("Enter the 6-digit code from your authenticator app");
+    setErrorField(null);
     submittingRef.current = true;
     setLoading(true);
     try {
-      const data = await api("POST", "/api/setup", { username: username.trim(), email: email.trim(), password, totpCode: code }, false);
-      if (data.error) return setError(data.error as string);
+      const data = await api("POST", "/api/setup", {
+        username: v.username.trim(), email: v.email.trim(), password: v.password, totpCode: code,
+      }, false);
+      if (data.error) {
+        setError(mapSetupCodeError(data.error as string));
+        setErrorField(/totp code/i.test(data.error as string) ? "totp" : null);
+        return;
+      }
       setRecoveryCodes(data.recoveryCodes as string[]);
       setEmailPending(data.emailPending === true);
       setStep("done");
@@ -67,120 +71,62 @@ export function SetupScreen() {
     }
   }
 
-  function handleTotpChange(val: string) {
-    const digits = val.replace(/\D/g, "").slice(0, 6);
-    setTotpCode(digits);
-    if (digits.length === 6) setTimeout(() => submitSetup(digits), 0);
+  function changeValues(v: ConfirmValues) {
+    setValues(v);
+    if (v.totpCode.length === 6 && !loadingRef.current) {
+      const ready = v.username.trim() && v.password.length >= 12 && v.password === v.password2;
+      if (ready) {
+        void submitSetup(v.totpCode);
+      }
+    }
   }
 
-  const stepIdx = step === "secret" ? 0 : step === "confirm" ? 1 : 2;
+  const plate = (
+    <Doorplate
+      title="Set up your homelab"
+      lede="This Pi has no account yet — you’ll be the admin. Connect an authenticator app, create your sign-in, and save your recovery codes."
+    />
+  );
 
+  let card: React.ReactNode;
   if (step === "done") {
-    const allCodes = recoveryCodes.join("\n");
-    return (
-      <div className="screen">
-        <div className="screen-box">
-          <div className="screen-tag">ACCOUNT MANAGER</div>
-          <div className="screen-title">Save your recovery codes</div>
-          <p style={{ fontSize: 13, color: "var(--muted)", marginBottom: 16 }}>
-            Store these somewhere safe. Each code works once — if you lose your authenticator, they&apos;re your only way back in.
-          </p>
-          <div className="card" style={{ marginBottom: 8 }}>
-            <div className="code-list">
-              {recoveryCodes.map(code => (
-                <div key={code} className="code-item">{code}</div>
-              ))}
-            </div>
-            <div className="code-copy-row">
-              <CopyButton text={allCodes} label="Copy all" />
-            </div>
-          </div>
-          {emailPending && (
-            <p style={{ fontSize: 13, color: "var(--muted)", marginTop: 16 }}>
-              Check your inbox — a verification link has been sent to confirm your email address.
-            </p>
-          )}
-          <button className="btn btn-gold" style={{ marginTop: 16 }} onClick={reboot}>
-            Continue to Sign In
-          </button>
-        </div>
-      </div>
+    card = (
+      <DoneStep
+        codes={recoveryCodes}
+        email={emailPending ? values.email.trim() : ""}
+        onDone={reboot}
+      />
+    );
+  } else if (step === "confirm") {
+    card = (
+      <ConfirmStep
+        kind="setup"
+        values={values}
+        onChange={changeValues}
+        error={error}
+        errorField={errorField}
+        loading={loading}
+        onBack={() => { setError(""); setErrorField(null); setStep("secret"); }}
+        onSubmit={() => { void submitSetup(); }}
+      />
+    );
+  } else {
+    card = (
+      <QrStep
+        formatted={formatted}
+        secret={secret}
+        qrUrl={qrUrl}
+        onNext={() => setStep("confirm")}
+      />
     );
   }
 
   return (
-    <div className="screen">
-      <div className="screen-box">
-        <div className="screen-tag">ACCOUNT MANAGER</div>
-        <div className="screen-title">Set up your account</div>
-
-        <div className="steps" aria-hidden="true">
-          {[0, 1].map(i => (
-            <div key={i} className={`step-dot${i <= stepIdx ? " active" : ""}`} />
-          ))}
-        </div>
-
-        {step === "secret" && (
-          <div>
-            <p className="field-hint" style={{ marginBottom: 16 }}>
-              Scan this QR code with your authenticator app (Google Authenticator, Authy, etc.) before continuing.
-            </p>
-            {qrUrl
-              ? <img src={qrUrl} alt="TOTP QR code" style={{ width: "100%", maxWidth: 200, display: "block", margin: "0 auto 12px" }} />
-              : <div style={{ display: "flex", justifyContent: "center", margin: "24px 0" }}><div className="spinner" /></div>
-            }
-            {formatted && (
-              <div style={{ marginBottom: 20 }}>
-                <div className="field-hint" style={{ marginBottom: 6 }}>Or enter manually:</div>
-                <div className="secret-box">{formatted}</div>
-                <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 4 }}>
-                  <CopyButton text={secret} label="Copy key" />
-                </div>
-              </div>
-            )}
-            <button className="btn btn-gold" onClick={() => setStep("confirm")} disabled={!qrUrl}>
-              I&apos;ve scanned it
-            </button>
-          </div>
-        )}
-
-        {step === "confirm" && (
-          <div>
-            {error && <div className="error-msg" role="alert">{error}</div>}
-            <div className="field">
-              <label htmlFor="setup-username">Username</label>
-              <input id="setup-username" value={username} onChange={e => setUsername(e.target.value)} autoFocus autoComplete="username" />
-            </div>
-            <div className="field">
-              <label htmlFor="setup-email">
-                Email <span style={{ color: "var(--muted)", fontWeight: 400 }}>(optional — for password reset)</span>
-              </label>
-              <input id="setup-email" type="email" value={email} onChange={e => setEmail(e.target.value)} autoComplete="email" />
-            </div>
-            <div className="field">
-              <label htmlFor="setup-password">Password</label>
-              <input id="setup-password" type="password" value={password} onChange={e => setPassword(e.target.value)} autoComplete="new-password" />
-              <div className="field-hint">At least 12 characters.</div>
-            </div>
-            <div className="field">
-              <label htmlFor="setup-password2">Confirm Password</label>
-              <input id="setup-password2" type="password" value={password2} onChange={e => setPassword2(e.target.value)} autoComplete="new-password" />
-            </div>
-            <div className="field">
-              <label htmlFor="setup-totp">Authenticator Code</label>
-              <input id="setup-totp" value={totpCode} onChange={e => handleTotpChange(e.target.value)}
-                placeholder="6 digits" maxLength={6} inputMode="numeric" autoComplete="one-time-code" />
-              <div className="field-hint">Enter the code shown in your authenticator app to confirm setup.</div>
-            </div>
-            <div className="btn-row">
-              <button className="btn btn-gold" onClick={() => submitSetup()} disabled={loading}>
-                {loading ? "Setting up…" : "Complete Setup"}
-              </button>
-              <button className="btn btn-ghost btn-sm" onClick={() => setStep("secret")}>Back</button>
-            </div>
-          </div>
-        )}
-      </div>
-    </div>
+    <AuthShell
+      documentTitle="Set up — Homelab"
+      plate={plate}
+      card={card}
+      cardLabel="Set up your account"
+    />
   );
 }

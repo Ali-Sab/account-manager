@@ -383,8 +383,8 @@ func TestLimits_AuthorizePOST_AccountLimit(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		w := postAuthorize(t, router, clientID, username, password, wrongTOTP)
 		wantStatus(t, "wrong TOTP", w, http.StatusOK)
-		if !strings.Contains(w.Body.String(), "Incorrect 2FA code.") {
-			t.Fatal("expected 2FA error message")
+		if !strings.Contains(w.Body.String(), authorizeWrongTOTPText) {
+			t.Fatal("expected authenticator code error message")
 		}
 	}
 
@@ -435,8 +435,8 @@ func TestLimits_AuthorizePOST_WrongPasswordNotCounted(t *testing.T) {
 		}
 	}
 	w := postAuthorize(t, router, clientID, username, password, wrongTOTP)
-	if !strings.Contains(w.Body.String(), "Incorrect 2FA code.") {
-		t.Fatalf("expected 2FA error message: %s", w.Body.String())
+	if !strings.Contains(w.Body.String(), authorizeWrongTOTPText) {
+		t.Fatalf("expected authenticator code error message: %s", w.Body.String())
 	}
 	w = postAuthorize(t, router, clientID, username, password, validTOTP(t, secret))
 	wantStatus(t, "valid while blocked", w, http.StatusOK)

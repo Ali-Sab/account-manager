@@ -464,7 +464,9 @@ test.describe("OAuth full flow", () => {
     });
     expect(badResp.status()).toBe(200);
     const errorHtml = await badResp.text();
-    expect(errorHtml).toContain("Incorrect 2FA code");
+    expect(errorHtml).toContain("That code didn’t work. Codes change every 30 seconds — try the current one.");
+    expect(errorHtml).toContain('role="alert"');
+    expect(errorHtml).toContain('aria-invalid="true"');
     const csrf2 = errorHtml.match(/name="_csrf"\s+value="([^"]+)"/)![1];
     expect(csrf2).toBeTruthy();
 

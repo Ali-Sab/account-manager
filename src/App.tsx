@@ -6,7 +6,23 @@ import { AccountScreen }        from "./screens/AccountScreen";
 import { InviteScreen }         from "./screens/InviteScreen";
 import { ResetPasswordScreen }  from "./screens/ResetPasswordScreen";
 import { EmailVerifyScreen }    from "./screens/EmailVerifyScreen";
+import { Shell }                from "./components/AuthShell";
+import { LoadBar }              from "./components/ui";
 import { returnTarget }         from "./returnTo";
+
+function BootScreen() {
+  return (
+    <Shell title="Sign in — Homelab">
+      <main className="auth" id="main" style={{ gridTemplateColumns: "minmax(0,1fr)", justifyItems: "center" }}>
+        <div className="boot-card panel" role="status" aria-live="polite">
+          <span className="mark" aria-hidden="true" />
+          <LoadBar />
+          <p className="boot-text">Checking your sign-in…</p>
+        </div>
+      </main>
+    </Shell>
+  );
+}
 
 function AppInner() {
   const { currentScreen, setScreen } = useAuth();
@@ -55,11 +71,7 @@ function AppInner() {
   }
 
   if (currentScreen === "loading" || (currentScreen === "account" && target)) {
-    return (
-      <div className="spinner-screen">
-        <div className="spinner" />
-      </div>
-    );
+    return <BootScreen />;
   }
   if (currentScreen === "setup")   return <SetupScreen />;
   if (currentScreen === "login")   return <LoginScreen />;

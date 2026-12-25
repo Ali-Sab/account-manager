@@ -1,106 +1,147 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { api } from "../api";
+import { AuthShell, Doorplate } from "../components/AuthShell";
+import { Field } from "../components/Field";
+import { Alert, Codes } from "../components/ui";
+import { mapResetError } from "../errors";
 
 interface Props {
   token: string;
   onDone: () => void;
 }
 
-function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) {
-  const [copied, setCopied] = useState(false);
-  function copy() {
-    navigator.clipboard.writeText(text).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    });
-  }
-  return (
-    <button className="btn btn-ghost btn-sm" onClick={copy}>
-      {copied ? "Copied!" : label}
-    </button>
-  );
-}
-
 export function ResetPasswordScreen({ token, onDone }: Props) {
-  const [newPassword, setNewPassword]   = useState("");
+  const [newPassword, setNewPassword] = useState("");
   const [newPassword2, setNewPassword2] = useState("");
-  const [totpCode, setTotpCode]         = useState("");
+  const [totpCode, setTotpCode] = useState("");
   const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
-  const [error, setError]               = useState("");
-  const [loading, setLoading]           = useState(false);
-  const [done, setDone]                 = useState(false);
+  const [error, setError] = useState("");
+  const [errorField, setErrorField] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [done, setDone] = useState(false);
+  const [expired, setExpired] = useState(false);
+  const loadingRef = useRef(false);
+  loadingRef.current = loading;
+  const pwRef = useRef<HTMLInputElement>(null);
+  const pw2Ref = useRef<HTMLInputElement>(null);
+  const totpRef = useRef<HTMLInputElement>(null);
+
+  function fail(message: string, field: string | null) {
+    setError(message);
+    setErrorField(field);
+    const map: Record<string, React.RefObject<HTMLInputElement | null>> = {
+      pw: pwRef, pw2: pw2Ref, totp: totpRef,
+    };
+    if (field && map[field]) map[field].current?.focus();
+  }
 
   async function submit(code = totpCode) {
+    if (loadingRef.current) return;
     setError("");
-    if (newPassword.length < 12) return setError("Password must be at least 12 characters");
-    if (newPassword !== newPassword2) return setError("Passwords do not match");
-    if (!code) return setError("Enter the 6-digit code from your authenticator app");
+    setErrorField(null);
+    if (newPassword.length < 12) return fail("Your new password needs at least 12 characters.", "pw");
+    if (newPassword !== newPassword2) return fail("Passwords don’t match.", "pw2");
+    if (!/^\d{6}$/.test(code)) return fail("Enter the 6-digit code from your authenticator app.", "totp");
     setLoading(true);
-    const data = await api("POST", "/api/auth/reset-password", { token, newPassword, totpCode: code }, false);
-    setLoading(false);
-    if (data.error) return setError(data.error as string);
-    setRecoveryCodes(data.recoveryCodes as string[]);
-    setDone(true);
+    try {
+      const data = await api("POST", "/api/auth/reset-password", {
+        token, newPassword, totpCode: code,
+      }, false);
+      if (data.error) {
+        const mapped = mapResetError(data.error as string);
+        if (mapped.expired) {
+          setExpired(true);
+          setError(mapped.message);
+          return;
+        }
+        fail(mapped.message, /code/i.test(data.error as string) ? "totp" : null);
+        return;
+      }
+      setRecoveryCodes(data.recoveryCodes as string[]);
+      setDone(true);
+    } finally {
+      setLoading(false);
+    }
   }
 
   function handleTotpChange(val: string) {
     const digits = val.replace(/\D/g, "").slice(0, 6);
     setTotpCode(digits);
-    if (digits.length === 6) submit(digits);
+    if (digits.length === 6 && !loadingRef.current && newPassword.length >= 12 && newPassword === newPassword2) {
+      window.setTimeout(() => { void submit(digits); }, 0);
+    }
   }
 
-  if (done && recoveryCodes.length > 0) {
-    return (
-      <div className="screen">
-        <div className="screen-box">
-          <div className="screen-tag">ACCOUNT MANAGER</div>
-          <div className="screen-title">Save your new recovery codes</div>
-          <p style={{ fontSize: 13, color: "var(--muted)", marginBottom: 16 }}>
-            Your password has been reset. Your old recovery codes are no longer valid — store these new ones somewhere safe.
-          </p>
-          <div className="card" style={{ marginBottom: 8 }}>
-            <div className="code-list">
-              {recoveryCodes.map(c => <div key={c} className="code-item">{c}</div>)}
-            </div>
-            <div className="code-copy-row">
-              <CopyButton text={recoveryCodes.join("\n")} label="Copy all" />
-            </div>
-          </div>
-          <button className="btn btn-gold" style={{ marginTop: 16 }} onClick={onDone}>Continue</button>
-        </div>
-      </div>
+  const plate = (
+    <Doorplate
+      title="Choose a new password"
+      lede="Your reset link works once and expires 1 hour after it was sent. You’ll also need a current code from your authenticator app — and your recovery codes will be replaced."
+    />
+  );
+
+  let card: React.ReactNode;
+  if (done) {
+    card = (
+      <>
+        <h2>Save your new recovery codes</h2>
+        <p className="sub">
+          Your password was reset, and your old recovery codes no longer work. Store these somewhere safe — you won’t see them again.
+        </p>
+        <Codes codes={recoveryCodes} title="Your new recovery codes" />
+        <button type="button" className="btn btn-primary btn-full mt-16" onClick={onDone}>
+          Continue to sign in
+        </button>
+      </>
+    );
+  } else if (expired) {
+    card = (
+      <>
+        <h2>This link has expired</h2>
+        {error && <Alert kind="danger" id="form-alert">{error}</Alert>}
+        <p className="sub">
+          Reset links work once and expire after 1 hour. Ask for a new link and it will arrive in a moment.
+        </p>
+        <button
+          type="button" className="btn btn-primary btn-full"
+          onClick={() => { window.location.assign(window.location.pathname + "?forgot=1"); }}
+        >
+          Request a new link
+        </button>
+      </>
+    );
+  } else {
+    card = (
+      <>
+        <h2>Reset your password</h2>
+        <p className="sub">Pick a new password of at least 12 characters, then confirm it with your authenticator app.</p>
+        {error && <Alert kind="danger" id="form-alert">{error}</Alert>}
+        <form onSubmit={e => { e.preventDefault(); void submit(); }} noValidate>
+          <Field
+            id="reset-pw" label="New password" type="password" reveal value={newPassword}
+            onChange={setNewPassword} autoComplete="new-password" hint="At least 12 characters."
+            enterKeyHint="next" invalid={errorField === "pw"} inputRef={pwRef}
+          />
+          <Field
+            id="reset-pw2" label="Confirm new password" type="password" reveal value={newPassword2}
+            onChange={setNewPassword2} autoComplete="new-password" enterKeyHint="next"
+            invalid={errorField === "pw2"} inputRef={pw2Ref}
+          />
+          <Field
+            id="reset-totp" label="Authenticator code" value={totpCode}
+            onChange={handleTotpChange} inputMode="numeric" maxLength={6}
+            autoComplete="one-time-code" autoCapitalize="none" autoCorrect="off" spellCheck={false}
+            hint="Your authenticator app shows a new 6-digit code every 30 seconds."
+            invalid={errorField === "totp"} inputRef={totpRef}
+          />
+          <button type="submit" className="btn btn-primary btn-full mt-16" disabled={loading} aria-busy={loading ? "true" : undefined}>
+            {loading ? "Resetting…" : "Reset password"}
+          </button>
+        </form>
+      </>
     );
   }
 
   return (
-    <div className="screen">
-      <div className="screen-box">
-        <div className="screen-tag">ACCOUNT MANAGER</div>
-        <div className="screen-title">Reset your password</div>
-        {error && <div className="error-msg" role="alert">{error}</div>}
-        <div className="field">
-          <label htmlFor="reset-pw">New Password</label>
-          <input id="reset-pw" type="password" value={newPassword} onChange={e => setNewPassword(e.target.value)}
-            autoFocus autoComplete="new-password" />
-          <div className="field-hint">At least 12 characters.</div>
-        </div>
-        <div className="field">
-          <label htmlFor="reset-pw2">Confirm New Password</label>
-          <input id="reset-pw2" type="password" value={newPassword2} onChange={e => setNewPassword2(e.target.value)}
-            autoComplete="new-password" />
-        </div>
-        <div className="field">
-          <label htmlFor="reset-totp">Authenticator Code</label>
-          <input id="reset-totp" value={totpCode} onChange={e => handleTotpChange(e.target.value)}
-            placeholder="6 digits" maxLength={6} inputMode="numeric" autoComplete="one-time-code" />
-          <div className="field-hint">
-            Your password reset also requires your TOTP code to confirm it&apos;s you.
-          </div>
-        </div>
-        <button className="btn btn-gold" onClick={submit} disabled={loading}>
-          {loading ? "Resetting…" : "Reset Password"}
-        </button>
-      </div>
-    </div>
+    <AuthShell documentTitle="Reset password — Homelab" plate={plate} card={card} cardLabel="Reset password" />
   );
 }

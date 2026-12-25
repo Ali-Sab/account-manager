@@ -2,8 +2,39 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Account Manager</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f7f5f0" />
+    <title>Account Manager — Homelab</title>
+    <script>
+      /* Pre-paint theme: same contract as homelab-ui theme.js / the family index.html. */
+      (function () {
+        try {
+          var known = { aurora: ["nebula","ember","tide","flora","dusk","ice"], paper: ["violet","terracotta","forest","harbor","plum","ochre"] };
+          var q = new URLSearchParams(location.search);
+          var pt = q.get("theme"), ps = q.get("scheme"), family = "", scheme = "";
+          if (pt && known[pt]) {
+            family = pt;
+            scheme = (ps && known[pt].indexOf(ps) >= 0) ? ps : (localStorage.getItem("theme-" + pt) || "").replace(pt + "-", "") || known[pt][0];
+          } else {
+            var stored = localStorage.getItem("theme") || "";
+            var i = stored.indexOf("-");
+            if (i > 0) {
+              family = stored.slice(0, i);
+              scheme = stored.slice(i + 1);
+              if (!known[family] || known[family].indexOf(scheme) < 0) { family = ""; scheme = ""; }
+            }
+            if (!family) {
+              var light = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
+              family = light ? "paper" : "aurora";
+              scheme = light ? "violet" : "nebula";
+            }
+          }
+          document.documentElement.dataset.theme = family;
+          document.documentElement.dataset.scheme = scheme;
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="app"></div>

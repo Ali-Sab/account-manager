@@ -780,8 +780,8 @@ func TestAuthorizePOST_NoSecretRejectsCode(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Errorf("want 200 (re-render), got %d", w.Code)
 	}
-	if !strings.Contains(w.Body.String(), "Incorrect 2FA code.") {
-		t.Error("expected 2FA error message in re-rendered form")
+	if !strings.Contains(w.Body.String(), authorizeWrongTOTPText) {
+		t.Error("expected authenticator code error message in re-rendered form")
 	}
 	if loc := w.Header().Get("Location"); loc != "" {
 		t.Errorf("want no Location header, got %q", loc)

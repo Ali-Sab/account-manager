@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"html/template"
 	"net/http"
 	"strings"
 	"time"
@@ -83,185 +82,6 @@ func (a *App) OAuthAuthorizationServer(w http.ResponseWriter, r *http.Request) {
 
 // ─── Authorization endpoint ───────────────────────────────────────────────────
 
-var authorizePageTmpl = template.Must(template.New("auth").Parse(`<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light dark">
-  <title>Authorize — Account Manager</title>
-  <style>
-    :root {
-      color-scheme: light dark;
-      --bg: #0a0e19;
-      --panel: rgba(255, 255, 255, .06);
-      --line: rgba(255, 255, 255, .12);
-      --control-line: #5b6780;
-      --input-bg: rgba(255, 255, 255, .04);
-      --text: #eef2fb;
-      --muted: #98a3b8;
-      --accent: #8b5cf6;
-      --accent-text: #a78bfa;
-      --accent-2: #22d3ee;
-      --on-accent: #12091f;
-      --red: #fb7185;
-      --shadow: none;
-    }
-    @media (prefers-color-scheme: light) {
-      :root {
-        --bg: #f7f5f0;
-        --panel: #fffdf9;
-        --line: #e6decf;
-        --control-line: #8f8573;
-        --input-bg: #ffffff;
-        --text: #28241d;
-        --muted: #6e6658;
-        --accent: #6b5bd6;
-        --accent-text: #6b5bd6;
-        --accent-2: #8f82ea;
-        --on-accent: #ffffff;
-        --red: #b23b2e;
-        --shadow: 0 18px 40px -20px rgba(40, 36, 29, .35);
-      }
-    }
-    *, *::before, *::after { box-sizing: border-box; }
-    body {
-      margin: 0;
-      min-height: 100vh;
-      padding: 32px 20px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-family: Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
-      font-size: 15px;
-      line-height: 1.5;
-      color: var(--text);
-      background:
-        radial-gradient(90% 70% at 8% -12%, color-mix(in srgb, var(--accent) 30%, transparent), transparent 60%),
-        radial-gradient(80% 60% at 102% 4%, color-mix(in srgb, var(--accent-2) 22%, transparent), transparent 58%),
-        radial-gradient(70% 60% at 50% 112%, color-mix(in srgb, var(--accent) 18%, transparent), transparent 62%),
-        var(--bg);
-    }
-    .card {
-      width: 100%;
-      max-width: 410px;
-      padding: 36px 32px;
-      background: var(--panel);
-      border: 1px solid var(--line);
-      border-radius: 18px;
-      box-shadow: var(--shadow);
-    }
-    .brand {
-      font-size: 11px;
-      font-weight: 600;
-      letter-spacing: .14em;
-      text-transform: uppercase;
-      color: var(--accent-text);
-      margin-bottom: 10px;
-    }
-    h1 { margin: 0 0 10px; font-size: 22px; font-weight: 500; letter-spacing: -.02em; }
-    .consent { margin: 0 0 22px; font-size: 13.5px; color: var(--muted); }
-    .consent strong { color: var(--text); font-weight: 500; }
-    .field { margin-bottom: 14px; }
-    label { display: block; margin-bottom: 6px; font-size: 12px; font-weight: 500; color: var(--muted); }
-    input[type=text], input[type=password] {
-      width: 100%;
-      padding: 10px 12px;
-      font: inherit;
-      font-size: 15px;
-      color: var(--text);
-      background: var(--input-bg);
-      border: 1px solid var(--control-line);
-      border-radius: 8px;
-    }
-    input[type=text]:focus-visible, input[type=password]:focus-visible {
-      outline: 2px solid var(--accent);
-      outline-offset: 1px;
-      border-color: transparent;
-    }
-    .hint { margin-top: 6px; font-size: 12px; color: var(--muted); }
-    .actions { display: flex; gap: 8px; margin-top: 20px; }
-    button {
-      min-height: 44px;
-      padding: 0 18px;
-      font: inherit;
-      font-size: 14px;
-      font-weight: 500;
-      border: 1px solid transparent;
-      border-radius: 8px;
-      cursor: pointer;
-    }
-    button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-    .allow { flex: 1; background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-    .allow:hover { filter: brightness(1.08); }
-    .deny { background: transparent; border-color: var(--control-line); color: var(--muted); }
-    .deny:hover { color: var(--text); }
-    .error {
-      margin: 0 0 16px;
-      padding: 9px 12px;
-      font-size: 13px;
-      color: var(--red);
-      background: color-mix(in srgb, var(--red) 12%, transparent);
-      border: 1px solid color-mix(in srgb, var(--red) 35%, transparent);
-      border-radius: 8px;
-    }
-    .back { display: block; margin-top: 20px; text-align: center; font-size: 13px; color: var(--muted); text-decoration: none; }
-    .back:hover { color: var(--text); }
-    .back:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
-  </style>
-</head>
-<body>
-  <main class="card">
-    <div class="brand">ACCOUNT MANAGER</div>
-    <h1>Authorize {{.ClientName}}</h1>
-    <p class="consent">This will allow <strong>{{.ClientName}}</strong> to use your homelab account. You'll return to the app when you're done.</p>
-    {{if .ErrorMsg}}<div class="error" role="alert">{{.ErrorMsg}}</div>{{end}}
-    <form method="POST" action="authorize">
-      <input type="hidden" name="client_id"             value="{{.ClientID}}">
-      <input type="hidden" name="redirect_uri"          value="{{.RedirectURI}}">
-      <input type="hidden" name="code_challenge"        value="{{.CodeChallenge}}">
-      <input type="hidden" name="code_challenge_method" value="{{.CodeChallengeMethod}}">
-      <input type="hidden" name="state"                 value="{{.State}}">
-      <div class="field">
-        <label for="username">Username</label>
-        <input type="text" id="username" name="username" autocomplete="username" required>
-      </div>
-      <div class="field">
-        <label for="password">Password</label>
-        <input type="password" id="password" name="password" autocomplete="current-password" required>
-      </div>
-      <div class="field">
-        <label for="totp">Authenticator code</label>
-        <input type="text" id="totp" name="totp" inputmode="numeric" maxlength="6" autocomplete="one-time-code" required>
-        <div class="hint">6 digits from your authenticator app</div>
-      </div>
-      <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
-      <div class="actions">
-        <button type="submit" name="decision" value="allow" class="allow">Log in &amp; Allow</button>
-        <button type="submit" name="decision" value="deny"  class="deny">Deny</button>
-      </div>
-    </form>
-    <a href="/" class="back">← Back to home</a>
-  </main>
-</body>
-</html>`))
-
-type authorizePageData struct {
-	ClientName          string
-	ClientID            string
-	RedirectURI         string
-	CodeChallenge       string
-	CodeChallengeMethod string
-	State               string
-	ErrorMsg            string
-	CSRFToken           string
-}
-
-func renderAuthorizePage(w http.ResponseWriter, data authorizePageData) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	authorizePageTmpl.Execute(w, data) //nolint:errcheck
-}
-
 // authedUserFromCookie returns the username of the user whose refreshToken cookie
 // is present and valid, enabling SSO auto-issue on the authorize endpoint.
 func (a *App) authedUserFromCookie(r *http.Request) (string, bool) {
@@ -318,6 +138,7 @@ func (a *App) AuthorizeGET(w http.ResponseWriter, r *http.Request) {
 		clientName = clientID
 	}
 	csrfToken := middleware.GenerateCSRFToken(w, r, a.Cfg.CsrfSecret, a.Cfg.IsProd)
+	shortHost, fullHost := hostParts(r.Host)
 	renderAuthorizePage(w, authorizePageData{
 		ClientName:          clientName,
 		ClientID:            clientID,
@@ -326,6 +147,8 @@ func (a *App) AuthorizeGET(w http.ResponseWriter, r *http.Request) {
 		CodeChallengeMethod: codeChallengeMethod,
 		State:               state,
 		CSRFToken:           csrfToken,
+		Host:                shortHost,
+		HostFull:            fullHost,
 	})
 }
 
@@ -355,6 +178,7 @@ func (a *App) AuthorizePOST(w http.ResponseWriter, r *http.Request) {
 	if clientName == "" {
 		clientName = clientID
 	}
+	shortHost, fullHost := hostParts(r.Host)
 	pageData := authorizePageData{
 		ClientName:          clientName,
 		ClientID:            clientID,
@@ -362,6 +186,8 @@ func (a *App) AuthorizePOST(w http.ResponseWriter, r *http.Request) {
 		CodeChallenge:       codeChallenge,
 		CodeChallengeMethod: codeChallengeMethod,
 		State:               state,
+		Host:                shortHost,
+		HostFull:            fullHost,
 	}
 
 	if decision != "allow" {
@@ -382,6 +208,8 @@ func (a *App) AuthorizePOST(w http.ResponseWriter, r *http.Request) {
 	hash := auth.HashPassword(password, salt)
 	if user == nil || hash != user.Hash {
 		pageData.ErrorMsg = "Incorrect username or password."
+		pageData.ErrorField = "password"
+		pageData.Username = username
 		pageData.CSRFToken = middleware.GenerateCSRFToken(w, r, a.Cfg.CsrfSecret, a.Cfg.IsProd)
 		renderAuthorizePage(w, pageData)
 		return
@@ -389,12 +217,15 @@ func (a *App) AuthorizePOST(w http.ResponseWriter, r *http.Request) {
 	release, ok := a.reserveSecondFactor(user.Username)
 	if !ok {
 		pageData.ErrorMsg = fmt.Sprintf("Too many attempts. Try again in %d minutes.", int(middleware.LimitWindow/time.Minute))
+		pageData.Username = username
 		pageData.CSRFToken = middleware.GenerateCSRFToken(w, r, a.Cfg.CsrfSecret, a.Cfg.IsProd)
 		renderAuthorizePage(w, pageData)
 		return
 	}
 	if !auth.VerifyTOTP(user.TotpSecret, totp) {
-		pageData.ErrorMsg = "Incorrect 2FA code."
+		pageData.ErrorMsg = "That code didn’t work. Codes change every 30 seconds — try the current one."
+		pageData.ErrorField = "totp"
+		pageData.Username = username
 		pageData.CSRFToken = middleware.GenerateCSRFToken(w, r, a.Cfg.CsrfSecret, a.Cfg.IsProd)
 		renderAuthorizePage(w, pageData)
 		return

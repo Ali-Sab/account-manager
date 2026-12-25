@@ -1,8 +1,15 @@
-import { useEffect, useState, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, fetchCsrfToken } from "../api";
 import { useAuth } from "../context/AuthContext";
+import { returnTarget } from "../returnTo";
+import { AuthShell, DestinationPlate, Doorplate } from "../components/AuthShell";
+import { Field } from "../components/Field";
+import { Alert, LoadBar, Spinner, StepRow } from "../components/ui";
+import { IconKey } from "../components/icons";
+import { isTransportMessage, mapLoginError, mapRecoveryError, mapTotpError } from "../errors";
 
-type Step = "passkey" | "password-step1" | "password-step2" | "recovery" | "forgot" | "forgot-sent";
+type Step = "step1" | "totp" | "recovery" | "forgot" | "forgot-sent";
+type Busy = "" | "passkey" | "password" | "totp" | "recovery" | "forgot";
 
 function b64url(buf: ArrayBuffer) {
   return btoa(String.fromCharCode(...new Uint8Array(buf)))
@@ -13,261 +20,398 @@ function fromB64url(s: string): Uint8Array {
   return Uint8Array.from(atob(b), c => c.charCodeAt(0));
 }
 
-const STEP_ORDER: Step[] = ["passkey", "password-step1", "password-step2"];
-
-function StepDots({ current }: { current: Step }) {
-  const idx = STEP_ORDER.indexOf(current);
-  if (idx < 0) return null;
-  return (
-    <div className="steps" aria-hidden="true">
-      {STEP_ORDER.map((s, i) => (
-        <div key={s} className={`step-dot${i <= idx ? " active" : ""}`} />
-      ))}
-    </div>
-  );
-}
-
 export function LoginScreen() {
   const { loginHasPasskeys, login } = useAuth();
-  const [step, setStep]         = useState<Step>(loginHasPasskeys ? "passkey" : "password-step1");
+  const target = returnTarget(window.location.search, window.location.hostname);
+  const initialParams = new URLSearchParams(window.location.search);
+
+  const [step, setStep] = useState<Step>(initialParams.get("forgot") === "1" ? "forgot" : "step1");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [mfaToken, setMfaToken] = useState("");
   const [totpCode, setTotpCode] = useState("");
   const [recovery, setRecovery] = useState("");
   const [forgotEmail, setForgotEmail] = useState("");
-  const [sentEmail, setSentEmail]     = useState("");
-  const [error, setError]       = useState("");
-  const [loading, setLoading]   = useState(false);
+  const [sentEmail, setSentEmail] = useState("");
+  const [error, setError] = useState("");
+  const [errorField, setErrorField] = useState<string | null>(null);
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState<Busy>("");
+  const [returning, setReturning] = useState(false);
+
+  const usernameRef = useRef<HTMLInputElement>(null);
+  const passwordRef = useRef<HTMLInputElement>(null);
   const totpRef = useRef<HTMLInputElement>(null);
+  const recoveryRef = useRef<HTMLInputElement>(null);
+  const forgotEmailRef = useRef<HTMLInputElement>(null);
+  const returnTimer = useRef<number | null>(null);
+  const busyRef = useRef<Busy>("");
+  busyRef.current = busy;
+
+  useEffect(() => () => {
+    if (returnTimer.current) window.clearTimeout(returnTimer.current);
+  }, []);
 
   useEffect(() => {
-    if (step === "password-step2") setTimeout(() => totpRef.current?.focus(), 50);
+    if (step === "totp") totpRef.current?.focus();
+    else if (step === "recovery") recoveryRef.current?.focus();
+    else if (step === "forgot") forgotEmailRef.current?.focus();
   }, [step]);
 
-  function goTo(s: Step) { setStep(s); setError(""); }
+  function clearMessages() {
+    setError("");
+    setErrorField(null);
+    setNotice("");
+  }
+
+  function fail(message: string, field: string | null = null) {
+    setError(message);
+    setErrorField(field);
+    setNotice("");
+    setBusy("");
+    requestAnimationFrame(() => {
+      const map: Record<string, React.RefObject<HTMLInputElement | null>> = {
+        username: usernameRef, password: passwordRef, totp: totpRef,
+        recovery: recoveryRef, forgotEmail: forgotEmailRef,
+      };
+      if (field && map[field]) map[field].current?.focus();
+    });
+  }
+
+  function completeLogin(accessToken: string, csrfToken?: string) {
+    if (target) {
+      setBusy("");
+      setReturning(true);
+      returnTimer.current = window.setTimeout(() => login(accessToken, csrfToken), 600);
+      return;
+    }
+    login(accessToken, csrfToken);
+  }
 
   async function loginWithPasskey() {
-    setError(""); setLoading(true);
+    clearMessages();
+    setBusy("passkey");
     try {
       const opts = await api("POST", "/api/webauthn/login/start", {}, false);
-      if (opts.error) { setError(opts.error as string); return; }
+      if (opts.error) {
+        const raw = opts.error as string;
+        fail(isTransportMessage(raw) ? raw : "Passkey sign-in failed. Try again, or use your password below.");
+        return;
+      }
 
       const pk = (opts as unknown as { publicKey: Record<string, unknown> }).publicKey;
       const publicKey = {
         ...(pk as object),
-        challenge:        fromB64url(pk.challenge as string),
-        allowCredentials: ((pk.allowCredentials as {id: string; type: string}[]) || []).map(c => ({
+        challenge: fromB64url(pk.challenge as string),
+        allowCredentials: ((pk.allowCredentials as { id: string; type: string }[]) || []).map(c => ({
           type: c.type as PublicKeyCredentialType,
           id: fromB64url(c.id),
         })),
       } as unknown as PublicKeyCredentialRequestOptions;
 
       const assertion = await navigator.credentials.get({ publicKey }) as PublicKeyCredential;
-      const resp      = assertion.response as AuthenticatorAssertionResponse;
+      const resp = assertion.response as AuthenticatorAssertionResponse;
       const encoded = {
-        id:    assertion.id,
+        id: assertion.id,
         rawId: b64url(assertion.rawId),
-        type:  assertion.type,
+        type: assertion.type,
         response: {
-          clientDataJSON:    b64url(resp.clientDataJSON),
+          clientDataJSON: b64url(resp.clientDataJSON),
           authenticatorData: b64url(resp.authenticatorData),
-          signature:         b64url(resp.signature),
-          userHandle:        resp.userHandle ? b64url(resp.userHandle) : undefined,
+          signature: b64url(resp.signature),
+          userHandle: resp.userHandle ? b64url(resp.userHandle) : undefined,
         },
       };
 
       const result = await api("POST", "/api/webauthn/login/finish", encoded, false);
-      if (result.error) { setError(result.error as string); return; }
+      if (result.error) {
+        fail("Passkey sign-in failed. Try again, or use your password below.");
+        return;
+      }
       await fetchCsrfToken();
-      login(result.accessToken as string);
+      completeLogin(result.accessToken as string);
     } catch (e: unknown) {
       const err = e as { name?: string };
-      if (err.name === "NotAllowedError") setError("Passkey sign-in was cancelled");
-      else setError("Passkey sign-in failed");
-    } finally {
-      setLoading(false);
+      if (err.name === "NotAllowedError") {
+        setError("");
+        setErrorField(null);
+        setNotice("Passkey sign-in was cancelled. Try again, or use your password below.");
+        setBusy("");
+      } else {
+        fail("Passkey sign-in failed. Try again, or use your password below.");
+      }
     }
   }
 
   async function submitStep1() {
-    setError(""); setLoading(true);
+    clearMessages();
+    if (!username.trim() || !password) {
+      fail("Enter your username and password.", !username.trim() ? "username" : "password");
+      return;
+    }
+    setBusy("password");
     const data = await api("POST", "/api/auth/login", { username: username.trim(), password }, false);
-    setLoading(false);
-    if (data.error) return setError(data.error as string);
+    if (data.error) {
+      fail(mapLoginError(data.error as string), "password");
+      return;
+    }
     setMfaToken(data.mfaToken as string);
-    setStep("password-step2");
+    setBusy("");
+    setTotpCode("");
+    setError("");
+    setErrorField(null);
+    setStep("totp");
   }
 
-  async function submitStep2(code = totpCode) {
-    setError(""); setLoading(true);
+  async function submitTotp(code = totpCode) {
+    if (busyRef.current) return;
+    clearMessages();
+    if (!/^\d{6}$/.test(code)) {
+      fail("Enter the 6-digit code from your authenticator app.", "totp");
+      return;
+    }
+    setBusy("totp");
     const data = await api("POST", "/api/auth/mfa", { mfaToken, code }, false);
-    setLoading(false);
-    if (data.error) return setError(data.error as string);
-    login(data.accessToken as string, data.csrfToken as string | undefined);
-  }
-
-  async function submitForgotPassword() {
-    setError(""); setLoading(true);
-    await api("POST", "/api/auth/forgot-password", { email: forgotEmail.trim() }, false);
-    setLoading(false);
-    setSentEmail(forgotEmail.trim());
-    setStep("forgot-sent");
+    if (data.error) {
+      fail(mapTotpError(data.error as string), "totp");
+      return;
+    }
+    setBusy("");
+    completeLogin(data.accessToken as string, data.csrfToken as string | undefined);
   }
 
   async function submitRecovery() {
-    setError(""); setLoading(true);
+    if (busyRef.current) return;
+    clearMessages();
+    if (!recovery.trim()) {
+      fail("Enter one of your recovery codes.", "recovery");
+      return;
+    }
+    setBusy("recovery");
     const data = await api("POST", "/api/auth/recovery", { mfaToken, code: recovery }, false);
-    setLoading(false);
-    if (data.error) return setError(data.error as string);
-    login(data.accessToken as string, data.csrfToken as string | undefined);
+    if (data.error) {
+      fail(mapRecoveryError(data.error as string), "recovery");
+      return;
+    }
+    setBusy("");
+    completeLogin(data.accessToken as string, data.csrfToken as string | undefined);
+  }
+
+  async function submitForgotPassword() {
+    clearMessages();
+    const em = forgotEmail.trim();
+    if (!em || em.indexOf("@") < 1) {
+      fail("Enter the email address on your account.", "forgotEmail");
+      return;
+    }
+    setBusy("forgot");
+    const data = await api("POST", "/api/auth/forgot-password", { email: em }, false);
+    if (data.error) {
+      fail(data.error as string);
+      return;
+    }
+    setBusy("");
+    setSentEmail(em);
+    setStep("forgot-sent");
+  }
+
+  function goStep1() {
+    clearMessages();
+    setTotpCode("");
+    setRecovery("");
+    setBusy("");
+    setStep("step1");
+    requestAnimationFrame(() => usernameRef.current?.focus());
+  }
+
+  function goForgot() {
+    clearMessages();
+    setBusy("");
+    setStep("forgot");
   }
 
   function handleTotpChange(val: string) {
     const digits = val.replace(/\D/g, "").slice(0, 6);
     setTotpCode(digits);
-    if (digits.length === 6) setTimeout(() => submitStep2(digits), 0);
+    if (digits.length === 6 && !busyRef.current) {
+      window.setTimeout(() => { void submitTotp(digits); }, 0);
+    }
+  }
+
+  const plate = target ? (
+    <Doorplate
+      title="Sign in to continue"
+      lede="After you sign in, this browser goes back to the app that sent you here."
+    >
+      <DestinationPlate title="Returns to" rows={[{ label: "Address", value: target, mono: true }]} />
+    </Doorplate>
+  ) : (
+    <Doorplate title="Sign in" lede="One account for every app on this Pi." />
+  );
+
+  let card: React.ReactNode;
+
+  if (returning) {
+    card = (
+      <>
+        <h2>Signing you in</h2>
+        <p className="sub">You’re signed in. Taking you back to the app that sent you here…</p>
+        <p className="fine"><span className="mono">{target}</span></p>
+        <div className="mt-16"><LoadBar label="Returning to the app" /></div>
+      </>
+    );
+  } else if (step === "forgot-sent") {
+    card = (
+      <>
+        <h2>Check your email</h2>
+        <p className="sub">
+          If <strong>{sentEmail}</strong> is registered, a reset link is on its way. It works once and expires in 1 hour.
+        </p>
+        <p className="fine">
+          Didn’t get it? Check the spam folder first. If your account has no email address, ask an admin to help you back in.
+        </p>
+        <div className="mt-16">
+          <button type="button" className="btn btn-quiet btn-full" onClick={goStep1}>Back to sign in</button>
+        </div>
+      </>
+    );
+  } else if (step === "forgot") {
+    card = (
+      <>
+        <StepRow step={1} total={1} back={goStep1} backText="Back to sign in" label="Reset password" />
+        <h2>Reset your password</h2>
+        <p className="sub">
+          Enter the email address on your account. If it matches, we’ll send a link that resets your password. The link works once and expires in 1 hour.
+        </p>
+        {error && <Alert kind="danger" id="form-alert">{error}</Alert>}
+        <form onSubmit={e => { e.preventDefault(); void submitForgotPassword(); }} noValidate>
+          <Field
+            id="forgotEmail" label="Email" type="email" value={forgotEmail}
+            onChange={setForgotEmail} autoComplete="email" autoCapitalize="none"
+            autoCorrect="off" spellCheck={false} enterKeyHint="send"
+            invalid={errorField === "forgotEmail"} inputRef={forgotEmailRef}
+          />
+          <button type="submit" className="btn btn-primary btn-full mt-16" disabled={busy === "forgot"} aria-busy={busy === "forgot" ? "true" : undefined}>
+            {busy === "forgot" ? "Sending…" : "Send reset link"}
+          </button>
+        </form>
+      </>
+    );
+  } else if (step === "totp") {
+    card = (
+      <>
+        <StepRow
+          step={2} total={2} back={goStep1} backText="Back"
+          backLabel="Back to username and password" label="Step 2 of 2"
+        />
+        <h2>Enter your authenticator code</h2>
+        <p className="sub">
+          Signing in as <strong>{username.trim()}</strong>. Open your authenticator app and enter the 6-digit code for this Pi.
+        </p>
+        {error && <Alert kind="danger" id="form-alert">{error}</Alert>}
+        <form onSubmit={e => { e.preventDefault(); void submitTotp(); }} noValidate>
+          <Field
+            id="totp" label="Authenticator code" value={totpCode} onChange={handleTotpChange}
+            otp inputMode="numeric" maxLength={6} autoComplete="one-time-code"
+            autoCapitalize="none" autoCorrect="off" spellCheck={false}
+            hint="Codes change every 30 seconds." invalid={errorField === "totp"} inputRef={totpRef}
+          />
+          <button type="submit" className="btn btn-primary btn-full mt-16" disabled={busy === "totp"} aria-busy={busy === "totp" ? "true" : undefined}>
+            {busy === "totp" ? "Verifying…" : "Verify"}
+          </button>
+        </form>
+        <div className="center mt-8">
+          <button
+            type="button" className="btn btn-text"
+            onClick={() => { clearMessages(); setBusy(""); setStep("recovery"); }}
+          >
+            Use a recovery code instead
+          </button>
+        </div>
+      </>
+    );
+  } else if (step === "recovery") {
+    card = (
+      <>
+        <StepRow
+          step={2} total={2} back={() => { clearMessages(); setBusy(""); setStep("totp"); }}
+          backText="Back to code" label="Step 2 of 2"
+        />
+        <h2>Use a recovery code</h2>
+        <p className="sub">
+          Each code works once. Enter one of the 8 codes you saved when you set up your account — letters and numbers, like <span className="mono">4c9a-71e2-b3</span>.
+        </p>
+        {error && <Alert kind="danger" id="form-alert">{error}</Alert>}
+        <form onSubmit={e => { e.preventDefault(); void submitRecovery(); }} noValidate>
+          <Field
+            id="recovery" label="Recovery code" value={recovery} onChange={setRecovery}
+            mono placeholder="xxxx-xxxx-xx" autoComplete="off" autoCapitalize="none"
+            autoCorrect="off" spellCheck={false} enterKeyHint="go"
+            invalid={errorField === "recovery"} inputRef={recoveryRef}
+          />
+          <button type="submit" className="btn btn-primary btn-full mt-16" disabled={busy === "recovery"} aria-busy={busy === "recovery" ? "true" : undefined}>
+            {busy === "recovery" ? "Signing in…" : "Sign in"}
+          </button>
+        </form>
+      </>
+    );
+  } else {
+    const hasPk = loginHasPasskeys;
+    const pkBusy = busy === "passkey";
+    const pwBusy = busy === "password";
+    card = (
+      <>
+        {error && <Alert kind="danger" id="form-alert">{error}</Alert>}
+        {notice && <Alert kind="notice">{notice}</Alert>}
+        {hasPk && (
+          <>
+            <button
+              type="button"
+              className="btn btn-primary btn-full btn-passkey"
+              onClick={() => { void loginWithPasskey(); }}
+              disabled={pkBusy}
+              aria-busy={pkBusy ? "true" : undefined}
+            >
+              {pkBusy ? <><Spinner />Waiting for your passkey…</> : <><IconKey />Sign in with a passkey</>}
+            </button>
+            <p className="pk-hint">Use Touch ID, Windows Hello or a security key.</p>
+            <div className="or">or use a password</div>
+          </>
+        )}
+        <form onSubmit={e => { e.preventDefault(); void submitStep1(); }} noValidate>
+          <Field
+            id="username" label="Username" value={username} onChange={setUsername}
+            autoComplete="username" autoCapitalize="none" autoCorrect="off"
+            spellCheck={false} enterKeyHint="next"
+            invalid={errorField === "username"} inputRef={usernameRef}
+          />
+          <Field
+            id="password" label="Password" type="password" reveal value={password}
+            onChange={setPassword} autoComplete="current-password" enterKeyHint="go"
+            invalid={errorField === "password"} inputRef={passwordRef}
+            aside={
+              <button type="button" className="linkbtn" onClick={goForgot}>Forgot password?</button>
+            }
+          />
+          <button
+            type="submit"
+            className={`btn ${hasPk ? "btn-quiet" : "btn-primary"} btn-full mt-16`}
+            disabled={pwBusy}
+            aria-busy={pwBusy ? "true" : undefined}
+          >
+            {pwBusy ? "Signing in…" : (hasPk ? "Sign in with password" : "Sign in")}
+          </button>
+        </form>
+      </>
+    );
   }
 
   return (
-    <div className="screen">
-      <div className="screen-box">
-        <div className="screen-tag">ACCOUNT MANAGER</div>
-        <div className="screen-title">Sign in</div>
-
-        <div aria-live="polite" aria-atomic="true">
-          {error && <div className="error-msg" role="alert">{error}</div>}
-        </div>
-
-        {step === "passkey" && (
-          <div>
-            <StepDots current="passkey" />
-            <p style={{ fontSize: 13, color: "var(--muted)", marginBottom: 20 }}>
-              Use a passkey saved on this device or a hardware security key.
-            </p>
-            <button className="btn btn-gold" style={{ width: "100%", marginBottom: 10 }}
-              onClick={loginWithPasskey} disabled={loading}>
-              {loading ? <span className="spinner" style={{ width: 16, height: 16, borderWidth: 1.5 }} /> : "Sign in with Passkey"}
-            </button>
-            <div style={{ textAlign: "center" }}>
-              <button className="btn btn-ghost btn-sm" onClick={() => goTo("password-step1")}>
-                Use password instead
-              </button>
-            </div>
-          </div>
-        )}
-
-        {step === "password-step1" && (
-          <div>
-            <StepDots current="password-step1" />
-            {loginHasPasskeys && (
-              <div style={{ marginBottom: 10, textAlign: "right" }}>
-                <button className="btn btn-ghost btn-sm" onClick={() => goTo("passkey")}>
-                  Use passkey instead
-                </button>
-              </div>
-            )}
-            <div className="field">
-              <label htmlFor="login-username">Username</label>
-              <input id="login-username" value={username} onChange={e => setUsername(e.target.value)} autoFocus
-                autoComplete="username"
-                onKeyDown={e => { if (e.key === "Enter") submitStep1(); }} />
-            </div>
-            <div className="field">
-              <label htmlFor="login-password">Password</label>
-              <input id="login-password" type="password" value={password} onChange={e => setPassword(e.target.value)}
-                autoComplete="current-password"
-                onKeyDown={e => { if (e.key === "Enter") submitStep1(); }} />
-            </div>
-            <button className="btn btn-gold" onClick={submitStep1} disabled={loading}>
-              {loading ? "Checking…" : "Continue"}
-            </button>
-            <div style={{ marginTop: 12, textAlign: "center" }}>
-              <button className="btn btn-ghost btn-sm" onClick={() => goTo("forgot")}>
-                Forgot password?
-              </button>
-            </div>
-          </div>
-        )}
-
-        {step === "password-step2" && (
-          <div>
-            <StepDots current="password-step2" />
-            <div className="field">
-              <label htmlFor="login-totp">Authenticator Code</label>
-              <input id="login-totp" ref={totpRef} value={totpCode}
-                onChange={e => handleTotpChange(e.target.value)}
-                placeholder="6 digits" maxLength={6} inputMode="numeric" autoComplete="one-time-code" />
-              <div className="field-hint">Enter the 6-digit code from your authenticator app.</div>
-            </div>
-            <div className="btn-row">
-              <button className="btn btn-gold" onClick={() => submitStep2()} disabled={loading || totpCode.length < 6}>
-                {loading ? "Verifying…" : "Verify"}
-              </button>
-              <button className="btn btn-ghost btn-sm" onClick={() => goTo("recovery")}>
-                Use recovery code
-              </button>
-            </div>
-          </div>
-        )}
-
-        {step === "forgot" && (
-          <div>
-            <p style={{ fontSize: 13, color: "var(--muted)", marginBottom: 16 }}>
-              Enter your email address and we&apos;ll send you a reset link.
-            </p>
-            <div className="field">
-              <label htmlFor="forgot-email">Email</label>
-              <input id="forgot-email" type="email" value={forgotEmail}
-                onChange={e => setForgotEmail(e.target.value)}
-                autoFocus autoComplete="email"
-                onKeyDown={e => { if (e.key === "Enter" && forgotEmail.trim()) submitForgotPassword(); }} />
-            </div>
-            <div className="btn-row">
-              <button className="btn btn-gold" onClick={submitForgotPassword}
-                disabled={loading || !forgotEmail.trim()}>
-                {loading ? "Sending…" : "Send Reset Link"}
-              </button>
-              <button className="btn btn-ghost btn-sm" onClick={() => goTo("password-step1")}>Back</button>
-            </div>
-          </div>
-        )}
-
-        {step === "forgot-sent" && (
-          <div>
-            <div className="success-msg" style={{ marginBottom: 16 }}>Reset link sent.</div>
-            <p style={{ fontSize: 13, color: "var(--muted)", marginBottom: 8 }}>
-              If <strong>{sentEmail}</strong> is registered, you&apos;ll receive an email shortly.
-            </p>
-            <p style={{ fontSize: 13, color: "var(--muted)", marginBottom: 20 }}>
-              Check your spam folder if it doesn&apos;t arrive within a few minutes.
-            </p>
-            <button className="btn btn-ghost btn-sm" onClick={() => goTo("password-step1")}>
-              Back to sign in
-            </button>
-          </div>
-        )}
-
-        {step === "recovery" && (
-          <div>
-            <div className="field">
-              <label htmlFor="login-recovery">Recovery Code</label>
-              <input id="login-recovery" value={recovery} onChange={e => setRecovery(e.target.value)}
-                placeholder="xxxx-xxxx-xx" autoFocus
-                onKeyDown={e => { if (e.key === "Enter") submitRecovery(); }} />
-              <div className="field-hint">Each code works once. Use one of the codes you saved when you first set up your account.</div>
-            </div>
-            <div className="btn-row">
-              <button className="btn btn-gold" onClick={submitRecovery} disabled={loading || !recovery.trim()}>
-                {loading ? "Checking…" : "Sign in"}
-              </button>
-              <button className="btn btn-ghost btn-sm" onClick={() => goTo("password-step2")}>
-                Back to TOTP
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
-    </div>
+    <AuthShell
+      documentTitle="Sign in — Homelab"
+      plate={plate}
+      card={card}
+      cardLabel="Sign in"
+    />
   );
 }
