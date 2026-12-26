@@ -1,10 +1,14 @@
 package handler
 
 import (
+	"encoding/json"
 	"log"
 	"net/http"
+	"time"
 
+	"account-manager/internal/auth"
 	"account-manager/internal/db"
+	"account-manager/internal/killswitch"
 
 	"github.com/go-chi/chi/v5"
 )
@@ -82,6 +86,86 @@ func (a *App) AdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = db.DeletePasswordResetTokensByUser(a.DB, target)
 	_ = db.DeleteEmailVerificationsByUser(a.DB, target)
+	jsonOK(w, map[string]bool{"ok": true})
+}
+
+// POST /api/admin/rotate-signing-key  (requireAuth + AdminOnly + CSRF)
+// The global sign-out (kill switch): confirms the admin's password, rotates the
+// signing key ring (dropping the old key), and clears every browser session,
+// OAuth refresh token, auth code and OAuth grant. The caller is signed out too.
+func (a *App) AdminRotateSigningKey(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		jsonErr(w, http.StatusBadRequest, "Invalid request")
+		return
+	}
+	username := usernameFromContext(r)
+	release, ok := a.reserveRotateKey(username)
+	if !ok {
+		tooManyAttempts(w)
+		return
+	}
+	if body.Password == "" {
+		jsonErr(w, http.StatusBadRequest, "Enter your password to confirm.")
+		return
+	}
+	user, _ := db.GetUser(a.DB, username)
+	if user == nil {
+		jsonErr(w, http.StatusNotFound, "User not found")
+		return
+	}
+	if !auth.VerifyPassword(body.Password, user.Salt, user.Hash) {
+		jsonErr(w, http.StatusUnauthorized, "Incorrect password. Check it and try again.")
+		return
+	}
+	release()
+
+	// Collect back-channel targets before the clear removes every token.
+	type notice struct {
+		username string
+		uris     []string
+	}
+	var notices []notice
+	if users, err := db.ListUsers(a.DB); err != nil {
+		log.Printf("warn: global sign-out: list users: %v", err)
+	} else {
+		for _, u := range users {
+			uris, err := db.GetBackchannelLogoutURIsForUser(a.DB, u.Username)
+			if err != nil {
+				log.Printf("warn: global sign-out: back-channel lookup %s: %v", u.Username, err)
+				continue
+			}
+			if len(uris) > 0 {
+				notices = append(notices, notice{username: u.Username, uris: uris})
+			}
+		}
+	}
+
+	kp, res, err := killswitch.Rotate(a.DB, a.Cfg.DataDir, false)
+	if err != nil {
+		log.Printf("emergency sign-out failed for admin %s: %v", username, err)
+		jsonErr(w, http.StatusInternalServerError, "Failed to rotate signing key")
+		return
+	}
+	a.keyMu.Lock()
+	if kp != nil {
+		a.Keys = kp
+	}
+	a.keyMu.Unlock()
+
+	// Best effort: a notify error must not fail the kill switch.
+	for _, n := range notices {
+		a.fireBackchannelLogout(n.username, reasonGlobalSignout, n.uris)
+	}
+
+	http.SetCookie(w, &http.Cookie{
+		Name: "refreshToken", Value: "", Path: "/", MaxAge: -1, Expires: time.Unix(0, 0),
+	})
+	w.Header().Set("Cache-Control", "no-store")
+	log.Printf("audit: admin %s ran emergency sign-out: rotated signing key to kid %s, cleared %d session(s), %d OAuth refresh token(s), %d auth code(s), %d OAuth grant(s)",
+		username, res.KID, res.Sessions, res.OAuthRefresh, res.AuthCodes, res.Grants)
 	jsonOK(w, map[string]bool{"ok": true})
 }
 

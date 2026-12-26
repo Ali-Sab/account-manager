@@ -91,6 +91,45 @@ Admins can delete other users via `DELETE /api/admin/users/:username`. This also
 
 ---
 
+## Emergency: sign out everyone (kill switch)
+
+Use this if you think a token or password leaked. It signs out every browser session (including yours) and stops every app token at once by rotating the server signing key. Every app must be allowed again.
+
+**From the UI (admin):** Account Settings → **Emergency sign-out** → **Sign out everyone** → enter your admin password to confirm. On success you are signed out too and land on sign-in with `Everyone is signed out. Sign in again to continue.` The panel also prints the terminal fallback command. `POST /api/admin/rotate-signing-key` is admin-only, CSRF-protected, rate-limited (3 attempts per 15 minutes per user), and requires `{ "password": "…" }`; an empty password is `400`, a wrong one is `401`, and neither changes anything.
+
+**One-word CLI shortcut** (installed at `~/.local/bin/am-kill-switch`, wraps the Docker command):
+
+```bash
+am-kill-switch
+```
+
+**Raw command** (the authoritative path when the UI or your sign-in is unavailable; string matches the panel):
+
+```bash
+# Docker deployment
+docker compose exec account-manager /app/account-manager rotate-keys
+
+# local checkout (uses DATA_DIR / DB_PATH from the environment or .env)
+go run ./cmd/server rotate-keys
+
+# built binary
+./account-manager rotate-keys
+```
+
+Both the UI and the CLI use the same steps:
+
+- Rotate the signing key ring: a new active key is generated and the **old key is dropped immediately**, so tokens signed by it stop verifying as soon as relying parties refetch JWKS (their cache is at most 5 minutes). The old private key is discarded and `DATA_DIR/keys/retired/` is emptied.
+- Clear every browser session (`refresh_tokens`), every OAuth/MCP refresh token (`oauth_refresh_tokens`), every auth code (`oauth_auth_codes`), every OAuth grant (`oauth_grants` — so every app must be allowed again), and WebAuthn challenge/session rows.
+- Send best-effort back-channel logout notices (reason `global_signout`) to clients that registered one; a notify failure does not fail the kill switch.
+- Write one audit log line with the admin username, new `kid` and row counts — never the password or tokens.
+- The running server reloads the key files when they change, so **no restart is needed**.
+
+`--keep-old` is only for a key-overlap window: it moves the previous public key to `DATA_DIR/keys/retired/<old-kid>.pem` (published in JWKS and accepted for verification until the next rotation or until those files are removed). **Grants, refresh tokens, auth codes and sessions are always cleared**, with or without `--keep-old`. Run `rotate-keys` without `--keep-old` later to drop the retired keys.
+
+`rotate-keys` rejects unknown flags and extra arguments (exit code 2 with usage); `--help` / `-h` prints usage and exits 0.
+
+---
+
 Passkeys can be named when added: `POST /api/webauthn/add-device/finish` accepts an optional `name` field alongside the WebAuthn credential (trimmed, max 40 code points; empty or absent stores `Device <n>`).
 
 ## Password reset (SMTP)
@@ -162,23 +201,6 @@ Every JWT carries a `kid` header naming the active signing key. The active key i
 
 The public keys are exposed at `GET /.well-known/jwks.json` (served with `Cache-Control: public, max-age=300`), which lists the active key and any retired keys (`DATA_DIR/keys/retired/<kid>.pem`). Relying parties fetch it at startup or via the `ACCOUNT_MANAGER_PUBLIC_KEY` env var (PEM contents of `data/keys/public.pem`). Resource servers that verify through JWKS should refetch the JWKS after a key rotation (or restart with the new key, or wait out the five-minute cache); tokens signed by the old key verify only while that key is still in the JWKS.
 
-### Global sign-out and key rotation (kill switch)
-
-Rotating the server signing key invalidates every token signed by the old key, and the same command clears every browser session, OAuth refresh token and auth code in the database:
-
-```bash
-# local checkout (uses DATA_DIR / DB_PATH from the environment or .env)
-go run ./cmd/server rotate-keys
-
-# built binary
-./account-manager rotate-keys
-
-# Docker deployment
-docker compose exec account-manager /app/account-manager rotate-keys
-```
-
-By default the old public key is dropped: all existing access tokens stop verifying right away and retired keys are removed. Add `--keep-old` to keep the previous public key in `DATA_DIR/keys/retired/<old-kid>.pem` (published in JWKS and accepted for verification) so old tokens stay valid during an overlap window; run `rotate-keys` without `--keep-old` later (or delete files in `keys/retired/`) to drop them. The old private key is discarded on rotation. The running server reloads the key files when they change, so no restart is needed; clearing sessions and tokens takes effect immediately. Relying parties that cache the JWKS still hold the old public key until their cache expires (at most the five-minute `max-age`), then refetch and see the new key.
-
 ---
 
 ## OAuth 2.0 endpoints
@@ -192,6 +214,7 @@ By default the old public key is dropped: all existing access tokens stop verify
 | `GET /api/account/apps` | Signed-in list of the caller's connected apps (grants joined with client name and first redirect URI) |
 | `DELETE /api/account/apps/{clientId}` | Revoke a grant: deletes the grant, the caller's refresh tokens for that client and unconsumed auth codes (idempotent) |
 | `PATCH /api/webauthn/credentials/{id}` | Rename one of the caller's passkeys (`{ "name": "…" }`, trimmed, 1–40 code points) |
+| `POST /api/admin/rotate-signing-key` | Emergency sign-out: admin password confirm, rotate signing key (drop old), clear sessions/refresh tokens/codes/grants (`{ "password": "…" }` → `200 {"ok": true}`, `Cache-Control: no-store`) |
 | `GET /logout?post_logout_redirect_uri=…` | Ends the session; redirects straight back for a same-host `/accounts/authorize` URL (consent “Use a different account”), or shows the confirmation page for a registered client origin |
 | `GET /.well-known/jwks.json` | Active and retired public keys as JWKS |
 | `GET /.well-known/oauth-authorization-server` | Discovery document |

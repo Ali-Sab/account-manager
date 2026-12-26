@@ -31,7 +31,7 @@ function isAuthorizePath(raw: string): boolean {
 }
 
 export function LoginScreen() {
-  const { loginHasPasskeys, login } = useAuth();
+  const { loginHasPasskeys, login, notice: authNotice, clearNotice } = useAuth();
   const search = window.location.search;
   const hostname = window.location.hostname;
   const origin = window.location.origin;
@@ -53,7 +53,7 @@ export function LoginScreen() {
   const [sentEmail, setSentEmail] = useState("");
   const [error, setError] = useState("");
   const [errorField, setErrorField] = useState<string | null>(null);
-  const [notice, setNotice] = useState(expired ? "Your sign-in ended. Sign in again to continue." : "");
+  const [notice, setNotice] = useState(expired ? "Your sign-in ended. Sign in again to continue." : authNotice);
   const [busy, setBusy] = useState<Busy>("");
   const [returning, setReturning] = useState(false);
 
@@ -147,10 +147,18 @@ export function LoginScreen() {
     else if (step === "forgot") forgotEmailRef.current?.focus();
   }, [step]);
 
+  // After an emergency sign-out, start typing at Username.
+  useEffect(() => {
+    if (authNotice && step === "step1") {
+      requestAnimationFrame(() => usernameRef.current?.focus());
+    }
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
   function clearMessages() {
     setError("");
     setErrorField(null);
     setNotice("");
+    clearNotice();
   }
 
   function fail(message: string, field: string | null = null) {

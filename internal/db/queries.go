@@ -827,30 +827,42 @@ func DeleteOAuthGrantsByUser(db *sql.DB, username string) error {
 	return err
 }
 
-// ClearAllSessionsAndTokens revokes every browser session, OAuth refresh token
-// and auth code. Used by signing-key rotation (global sign-out).
-func ClearAllSessionsAndTokens(db *sql.DB) (sessions, oauthRefresh, authCodes int64, err error) {
+// ClearAllSessionsAndTokens revokes every browser session, OAuth refresh token,
+// auth code, OAuth grant and WebAuthn challenge/session. Used by signing-key
+// rotation (global sign-out).
+func ClearAllSessionsAndTokens(db *sql.DB) (sessions, oauthRefresh, authCodes, grants int64, err error) {
 	tx, err := db.Begin()
 	if err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, 0, err
 	}
 	defer tx.Rollback() //nolint:errcheck
 	res, err := tx.Exec("DELETE FROM refresh_tokens")
 	if err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, 0, err
 	}
 	sessions, _ = res.RowsAffected()
 	res, err = tx.Exec("DELETE FROM oauth_refresh_tokens")
 	if err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, 0, err
 	}
 	oauthRefresh, _ = res.RowsAffected()
 	res, err = tx.Exec("DELETE FROM oauth_auth_codes")
 	if err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, 0, err
 	}
 	authCodes, _ = res.RowsAffected()
-	return sessions, oauthRefresh, authCodes, tx.Commit()
+	res, err = tx.Exec("DELETE FROM oauth_grants")
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	grants, _ = res.RowsAffected()
+	if _, err = tx.Exec("DELETE FROM webauthn_sessions"); err != nil {
+		return 0, 0, 0, 0, err
+	}
+	if _, err = tx.Exec("DELETE FROM webauthn_challenges"); err != nil {
+		return 0, 0, 0, 0, err
+	}
+	return sessions, oauthRefresh, authCodes, grants, tx.Commit()
 }
 
 // ─── Pending invites ──────────────────────────────────────────────────────────

@@ -284,4 +284,116 @@ test.describe("Part B — SPA states", () => {
     await expect(page.getByText("That didn’t go through. Try again.")).toBeVisible();
     await expect(page.getByText("Failed to revoke access")).toHaveCount(0);
   });
+  test("admin emergency sign-out: order, confirm focus, errors, busy, success notice", async ({ page }) => {
+    await serveSpa(page);
+    const accountRoutes = {
+      "/api/auth/refresh": (route: import("@playwright/test").Route) => route.fulfill({ json: { accessToken: "tok" } }),
+      "/api/webauthn/credentials": (route: import("@playwright/test").Route) => route.fulfill({ json: [] }),
+      "/api/auth/recovery-codes/count": (route: import("@playwright/test").Route) => route.fulfill({ json: { remaining: 8 } }),
+      "/api/auth/me": (route: import("@playwright/test").Route) =>
+        route.fulfill({ json: { username: "alice", email: "alison@example.com", isAdmin: true } }),
+      "/api/auth/email/pending": (route: import("@playwright/test").Route) => route.fulfill({ json: {} }),
+      "/api/account/apps GET": (route: import("@playwright/test").Route) => route.fulfill({ json: { apps: [] } }),
+      "/api/admin/users": (route: import("@playwright/test").Route) =>
+        route.fulfill({ json: [{ username: "alice", email: "", isAdmin: true, createdAt: 1763000000000 }] }),
+    };
+    let releaseSuccess!: () => void;
+    let mode: "wrong" | "server" | "gate" = "wrong";
+    const gate = new Promise<void>((r) => { releaseSuccess = r; });
+    await page.route("**/accounts/api/**", mockBase({
+      ...accountRoutes,
+      "/api/admin/rotate-signing-key POST": async (route) => {
+        if (mode === "wrong") return route.fulfill({ status: 401, json: { error: "Incorrect password. Check it and try again." } });
+        if (mode === "server") return route.fulfill({ status: 500, json: { error: "server failed" } });
+        await gate;
+        return route.fulfill({ json: { ok: true } });
+      },
+      "/api/auth/login POST": (route) => route.fulfill({ status: 401, json: { error: "Invalid credentials" } }),
+    }));
+    await page.goto(`${BASE}/accounts/`);
+    await expect(page.getByRole("heading", { name: "Emergency sign-out" })).toBeVisible();
+    await expect(page.getByText("Terminal fallback:")).toBeVisible();
+    await expect(page.locator(".cli-code")).toHaveText("docker compose exec account-manager /app/account-manager rotate-keys");
+    const order = await page.evaluate(() =>
+      ["sec-users", "sec-security", "sec-danger"].map((id) => document.getElementById(id)?.id ?? "")
+    );
+    expect(order).toEqual(["sec-users", "sec-security", "sec-danger"]);
+
+    // Esc closes and returns focus to the trigger.
+    await page.locator("#secAsk").click();
+    await expect(page.locator("#secPw")).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(page.locator("#secPw")).toHaveCount(0);
+    await expect(page.locator("#secAsk")).toBeFocused();
+
+    // Cancel also returns focus to the trigger.
+    await page.locator("#secAsk").click();
+    await page.getByRole("button", { name: "Cancel" }).click();
+    await expect(page.locator("#secAsk")).toBeFocused();
+
+    // Empty password.
+    await page.locator("#secAsk").click();
+    await page.getByRole("button", { name: "Sign out everyone", exact: true }).click();
+    await expect(page.locator("#security-alert")).toHaveText("Enter your password to confirm.");
+    await expect(page.locator("#secPw")).toHaveAttribute("aria-invalid", "true");
+    await expect(page.locator("#secPw")).toBeFocused();
+
+    // Wrong password keeps the value.
+    await page.locator("#secPw").fill("wrong-password");
+    mode = "wrong";
+    await page.getByRole("button", { name: "Sign out everyone", exact: true }).click();
+    await expect(page.locator("#security-alert")).toHaveText("Incorrect password. Check it and try again.");
+    await expect(page.locator("#secPw")).toHaveValue("wrong-password");
+    await expect(page.locator("#secPw")).toHaveAttribute("aria-invalid", "true");
+
+    // Server/network error maps to the neutral copy and keeps the field.
+    mode = "server";
+    await page.locator("#secPw").fill("boom");
+    await page.getByRole("button", { name: "Sign out everyone", exact: true }).click();
+    await expect(page.locator("#security-alert")).toHaveText("That didn’t work. Nothing was changed. Try again.");
+    await expect(page.locator("#secPw")).toHaveValue("boom");
+
+    // Busy state, then success lands on sign-in with the status notice.
+    mode = "gate";
+    await page.locator("#secPw").fill("password1234");
+    await page.getByRole("button", { name: "Sign out everyone", exact: true }).click();
+    const busy = page.getByRole("button", { name: "Signing out everyone…" });
+    await expect(busy).toBeDisabled();
+    await expect(busy).toHaveAttribute("aria-busy", "true");
+    await expect(page.getByRole("button", { name: "Cancel" })).toBeDisabled();
+    releaseSuccess();
+    await expect(page.getByRole("heading", { name: "Sign in", level: 1 })).toBeVisible();
+    const notice = page.getByRole("status").filter({ hasText: "Everyone is signed out. Sign in again to continue." });
+    await expect(notice).toBeVisible();
+    await expect(page.locator("#username")).toBeFocused();
+
+    // The notice clears on the next sign-in attempt.
+    await page.getByLabel("Username").fill("alice");
+    await page.getByLabel("Password", { exact: true }).fill("nope");
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(notice).toHaveCount(0);
+    await expect(page.getByText("Incorrect username or password.")).toBeVisible();
+  });
+
+  test("non-admin does not get the Emergency sign-out panel", async ({ page }) => {
+    await serveSpa(page);
+    await page.route("**/accounts/api/**", mockBase({
+      "/api/auth/refresh": (route) => route.fulfill({ json: { accessToken: "tok" } }),
+      "/api/webauthn/credentials": (route) => route.fulfill({ json: [] }),
+      "/api/auth/recovery-codes/count": (route) => route.fulfill({ json: { remaining: 8 } }),
+      "/api/auth/me": (route) => route.fulfill({ json: { username: "kevina", email: "", isAdmin: false } }),
+      "/api/auth/email/pending": (route) => route.fulfill({ json: {} }),
+      "/api/account/apps GET": (route) => route.fulfill({ json: { apps: [] } }),
+    }));
+    await page.goto(`${BASE}/accounts/`);
+    await expect(page.getByRole("heading", { name: "Connected apps" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Emergency sign-out" })).toHaveCount(0);
+    await expect(page.getByText("Emergency sign-out")).toHaveCount(0);
+    await expect(page.getByText("Users & invites")).toHaveCount(0);
+    const order = await page.evaluate(() =>
+      ["sec-apps", "sec-security", "sec-danger"].map((id) => document.getElementById(id)?.id ?? "")
+    );
+    expect(order).toEqual(["sec-apps", "", "sec-danger"]);
+  });
+
 });

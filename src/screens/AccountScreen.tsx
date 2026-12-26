@@ -83,8 +83,22 @@ function Section({
   );
 }
 
+const SEC_CLI = "docker compose exec account-manager /app/account-manager rotate-keys";
+
+function CliNote() {
+  return (
+    <div className="cli">
+      <p className="cli-label">Terminal fallback:</p>
+      <div className="cli-row">
+        <code className="cli-code">{SEC_CLI}</code>
+        <CopyButton text={SEC_CLI} label="Copy" />
+      </div>
+    </div>
+  );
+}
+
 export function AccountScreen() {
-  const { logout } = useAuth();
+  const { logout, emergencyLogout } = useAuth();
 
   const [loading, setLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -140,6 +154,11 @@ export function AccountScreen() {
   const [deleteError, setDeleteError] = useState("");
   const [deleteLoading, setDeleteLoading] = useState(false);
 
+  const [secConfirm, setSecConfirm] = useState(false);
+  const [secPassword, setSecPassword] = useState("");
+  const [secError, setSecError] = useState("");
+  const [secLoading, setSecLoading] = useState(false);
+
   const pwCurrentRef = useRef<HTMLInputElement>(null);
   const pwNewRef = useRef<HTMLInputElement>(null);
   const pwNew2Ref = useRef<HTMLInputElement>(null);
@@ -147,6 +166,8 @@ export function AccountScreen() {
   const deletePwRef = useRef<HTMLInputElement>(null);
   const pkAddNameRef = useRef<HTMLInputElement>(null);
   const pkRenameRef = useRef<HTMLInputElement>(null);
+  const secPwRef = useRef<HTMLInputElement>(null);
+  const secAskRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => { void loadData(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -168,6 +189,25 @@ export function AccountScreen() {
     const t = window.setTimeout(() => setResendLeft(n => (n > 0 ? n - 1 : 0)), 1000);
     return () => window.clearTimeout(t);
   }, [resendLeft]);
+
+  useEffect(() => {
+    if (secConfirm) requestAnimationFrame(() => secPwRef.current?.focus());
+  }, [secConfirm]);
+
+  useEffect(() => {
+    if (!secConfirm) return;
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape" && !secLoading) {
+        e.preventDefault();
+        setSecConfirm(false);
+        setSecError("");
+        setSecPassword("");
+        requestAnimationFrame(() => secAskRef.current?.focus());
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [secConfirm, secLoading]);
 
   async function loadData() {
     setLoading(true);
@@ -474,6 +514,51 @@ export function AccountScreen() {
     const data = await api("POST", "/api/admin/invite");
     if (data.error) { setInviteError(data.error as string); return; }
     setInviteURL(data.url as string);
+  }
+
+  function openSecurityConfirm() {
+    setSecConfirm(true);
+    setSecPassword("");
+    setSecError("");
+  }
+
+  function closeSecurityConfirm(returnFocus: boolean) {
+    if (secLoading) return;
+    setSecConfirm(false);
+    setSecError("");
+    setSecPassword("");
+    if (returnFocus) requestAnimationFrame(() => secAskRef.current?.focus());
+  }
+
+  async function signOutEveryone() {
+    setSecError("");
+    if (!secPassword) {
+      setSecError("Enter your password to confirm.");
+      requestAnimationFrame(() => secPwRef.current?.focus());
+      return;
+    }
+    setSecLoading(true);
+    try {
+      const data = await api("POST", "/api/admin/rotate-signing-key", { password: secPassword });
+      if (data.error) {
+        const raw = typeof data.error === "string" ? data.error : "";
+        if (/incorrect password/i.test(raw)) {
+          setSecError("Incorrect password. Check it and try again.");
+        } else if (/enter your password/i.test(raw)) {
+          setSecError("Enter your password to confirm.");
+        } else {
+          setSecError("That didn’t work. Nothing was changed. Try again.");
+        }
+        requestAnimationFrame(() => secPwRef.current?.focus());
+        return;
+      }
+      emergencyLogout();
+    } catch {
+      setSecError("That didn’t work. Nothing was changed. Try again.");
+      requestAnimationFrame(() => secPwRef.current?.focus());
+    } finally {
+      setSecLoading(false);
+    }
   }
 
   function finishEmailEdit() {
@@ -934,6 +1019,59 @@ export function AccountScreen() {
     </Section>
   );
 
+  const securitySection = isAdmin && (
+    <Section
+      id="security"
+      title="Emergency sign-out"
+      cls="danger-sec"
+      desc={!secConfirm ? "Use this if you think a token or password leaked. It signs out every browser session, including yours, and stops every app token at once by rotating the server signing key. Every app must be allowed again." : undefined}
+    >
+      {secConfirm ? (
+        <>
+          <div role="group" aria-label="Confirm sign out everyone">
+            {secError && <Alert kind="danger" id="security-alert">{secError}</Alert>}
+            <p className="sec-desc" style={{ marginBottom: 10 }}>
+              Enter your password to confirm. This signs out every session and stops every app token at once.
+            </p>
+            <form onSubmit={e => { e.preventDefault(); void signOutEveryone(); }} noValidate>
+              <div className="inline-form">
+                <Field
+                  id="secPw" label="Password" type="password" reveal value={secPassword}
+                  onChange={setSecPassword} autoComplete="current-password"
+                  invalid={!!secError} alertId="security-alert" inputRef={secPwRef}
+                />
+                <button
+                  type="submit" className="btn btn-danger-fill"
+                  disabled={secLoading} aria-busy={secLoading ? "true" : undefined}
+                >
+                  {secLoading ? "Signing out everyone…" : "Sign out everyone"}
+                </button>
+                <button
+                  type="button" className="btn btn-quiet"
+                  disabled={secLoading}
+                  onClick={() => closeSecurityConfirm(true)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          </div>
+          <CliNote />
+        </>
+      ) : (
+        <>
+          <button
+            type="button" className="btn btn-danger" id="secAsk" ref={secAskRef}
+            onClick={openSecurityConfirm}
+          >
+            Sign out everyone
+          </button>
+          <CliNote />
+        </>
+      )}
+    </Section>
+  );
+
   const deleteSection = (
     <Section
       id="danger"
@@ -1034,6 +1172,7 @@ export function AccountScreen() {
             {emailSection}
             {appsSection}
             {usersSection}
+            {securitySection}
             {deleteSection}
           </div>
         </div>

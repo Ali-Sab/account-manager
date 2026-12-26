@@ -99,6 +99,7 @@ func buildRouter(app *App) http.Handler {
 		r.Get("/users", app.AdminListUsers)
 		r.Delete("/users/{username}", app.AdminDeleteUser)
 		r.Post("/invite", app.AdminCreateInvite)
+		r.With(csrfProtect).Post("/rotate-signing-key", app.AdminRotateSigningKey)
 	})
 
 	r.Get("/logout", app.LogoutGET)

@@ -15,10 +15,22 @@ type Limits struct {
 	SecondFactorFailures *middleware.RateLimiter
 	// EmailSends counts verification emails per account (adding or resending).
 	EmailSends *middleware.RateLimiter
+	// RotateKeyAttempts counts emergency sign-out password attempts per account.
+	RotateKeyAttempts *middleware.RateLimiter
 }
 
 // EmailSendMax is the per-account budget for verification emails in one window.
 const EmailSendMax = 3
+
+// RotateKeyMax is the per-account budget for emergency sign-out attempts in one window.
+const RotateKeyMax = 3
+
+func (a *App) reserveRotateKey(username string) (release func(), ok bool) {
+	if a.Limits == nil || a.Limits.RotateKeyAttempts == nil {
+		return func() {}, true
+	}
+	return a.Limits.RotateKeyAttempts.Reserve("user:" + username)
+}
 
 // reserveEmailSend takes one send slot for username. ok=false means the
 // account must wait for the window to reset.

@@ -39,6 +39,7 @@ func newRouter(app *handler.App, cfg *config.Config) http.Handler {
 		ClientAuthFailures:   middleware.NewRateLimiter(cfg.RateLimitMax, middleware.LimitWindow),
 		SecondFactorFailures: middleware.NewRateLimiter(secondFactorMax(cfg.RateLimitMax), middleware.LimitWindow),
 		EmailSends:           middleware.NewRateLimiter(handler.EmailSendMax, middleware.LimitWindow),
+		RotateKeyAttempts:    middleware.NewRateLimiter(handler.RotateKeyMax, middleware.LimitWindow),
 	}
 
 	// ─── Middleware factories ─────────────────────────────────────────────────
@@ -134,6 +135,7 @@ func newRouter(app *handler.App, cfg *config.Config) http.Handler {
 			r.Get("/users", app.AdminListUsers)
 			r.Delete("/users/{username}", app.AdminDeleteUser)
 			r.Post("/invite", app.AdminCreateInvite)
+			r.With(csrfProtect).Post("/rotate-signing-key", app.AdminRotateSigningKey)
 		})
 	})
 

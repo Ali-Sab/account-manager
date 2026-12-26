@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -11,9 +12,18 @@ import (
 	"account-manager/internal/config"
 	"account-manager/internal/db"
 	"account-manager/internal/handler"
-	"account-manager/internal/keys"
+	"account-manager/internal/killswitch"
 	"account-manager/internal/setup"
 )
+
+const rotateKeysUsage = `usage: account-manager rotate-keys [--keep-old]
+
+Global sign-out (kill switch): rotate the signing key and clear every browser
+session, OAuth refresh token, auth code, OAuth grant and WebAuthn challenge.
+
+The old signing key is dropped immediately unless --keep-old is set, in which
+case it stays in JWKS for an overlap window. Grants are always cleared.
+`
 
 func main() {
 	// Load .env if present (ignored in production where vars are set directly).
@@ -22,8 +32,7 @@ func main() {
 	cfg := config.Load()
 
 	if len(os.Args) > 1 && os.Args[1] == "rotate-keys" {
-		runRotateKeys(cfg, os.Args[2:])
-		return
+		os.Exit(runRotateKeys(cfg, os.Args[2:], os.Stdout, os.Stderr))
 	}
 
 	// Open DB (runs migrations).
@@ -58,29 +67,37 @@ func main() {
 }
 
 // runRotateKeys is the global kill switch: rotate the signing key and clear
-// every session, OAuth refresh token and auth code. Pass --keep-old to keep
-// the previous public key in the JWKS ring so old tokens stay valid until the
-// next rotation (or until keys/retired is emptied).
-func runRotateKeys(cfg *config.Config, args []string) {
+// every session, OAuth refresh token, auth code, OAuth grant and WebAuthn
+// state. Pass --keep-old to keep the previous public key in the JWKS ring so
+// old tokens stay valid until the next rotation (or until keys/retired is
+// emptied). Unknown flags are rejected.
+func runRotateKeys(cfg *config.Config, args []string, out, errOut io.Writer) int {
 	keepOld := false
 	for _, a := range args {
-		if a == "--keep-old" {
+		switch a {
+		case "-h", "--help":
+			fmt.Fprint(out, rotateKeysUsage)
+			return 0
+		case "--keep-old":
 			keepOld = true
+		default:
+			fmt.Fprintf(errOut, "rotate-keys: unknown argument %q\n\n%s", a, rotateKeysUsage)
+			return 2
 		}
-	}
-	kp, err := keys.Rotate(cfg.DataDir, keepOld)
-	if err != nil {
-		log.Fatalf("rotate keys: %v", err)
 	}
 	sqlDB, err := db.Open(cfg.DBPath)
 	if err != nil {
-		log.Fatalf("open database: %v", err)
+		fmt.Fprintf(errOut, "open database: %v\n", err)
+		return 1
 	}
 	defer sqlDB.Close()
-	sessions, oauthRefresh, authCodes, err := db.ClearAllSessionsAndTokens(sqlDB)
+	_, res, err := killswitch.Rotate(sqlDB, cfg.DataDir, keepOld)
 	if err != nil {
-		log.Fatalf("clear sessions: %v", err)
+		fmt.Fprintf(errOut, "rotate keys: %v\n", err)
+		return 1
 	}
-	fmt.Printf("Rotated signing key to kid %s (keep-old=%v)\n", kp.ActiveKID(), keepOld)
-	fmt.Printf("Cleared %d browser session(s), %d OAuth refresh token(s), %d auth code(s)\n", sessions, oauthRefresh, authCodes)
+	fmt.Fprintf(out, "Rotated signing key to kid %s (keep-old=%v)\n", res.KID, res.KeepOld)
+	fmt.Fprintf(out, "Cleared %d browser session(s), %d OAuth refresh token(s), %d auth code(s), %d OAuth grant(s)\n",
+		res.Sessions, res.OAuthRefresh, res.AuthCodes, res.Grants)
+	return 0
 }

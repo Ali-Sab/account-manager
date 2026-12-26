@@ -256,6 +256,7 @@ const (
 	reasonPasswordChanged = "password_changed"
 	reasonPasswordReset   = "password_reset"
 	reasonAccountDeleted  = "account_deleted"
+	reasonGlobalSignout   = "global_signout"
 )
 
 // revokeCloudBackup deletes both clients' codes and refresh tokens in one
