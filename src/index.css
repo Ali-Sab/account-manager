@@ -681,6 +681,10 @@ main { outline: none; }
 }
 .rowitem:first-child { border-top: 0; padding-top: 2px; }
 .rowitem:last-child { padding-bottom: 2px; }
+/* Rows are wrapped in a <div> for the inline confirm, so :first-child
+   matches every .rowitem; separate adjacent wrapped rows with the hairline. */
+.rowlist > div + div > .rowitem { border-top: 1px solid var(--border); padding-top: 11px; }
+.rowlist > div:not(:last-child) > .rowitem { padding-bottom: 11px; }
 .rowmain { min-width: 0; flex: 1 1 200px; }
 .rtitle { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; font-size: 14px; font-weight: 550; color: var(--text); overflow-wrap: anywhere; }
 .rmeta { margin-top: 2px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
@@ -732,6 +736,68 @@ main { outline: none; }
 
 /* Focus visibility for the mockup's focus screenshot helper */
 .focus-ring:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+
+/* ==========================================================================
+   Part B — handoff, consent, connected apps, passkey names, resend email
+   ========================================================================== */
+
+/* Request plate footnote (handoff with client details unavailable) */
+.dplate-foot { margin: 10px 0 0; padding-top: 9px; border-top: 1px solid var(--border); font-size: 12.5px; line-height: 1.45; color: var(--muted); }
+
+/* Consent card */
+.card .who { margin: 0 0 2px; font-size: 13.5px; color: var(--muted); display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.card .who strong { color: var(--text); font-weight: 600; font-size: 14px; }
+.card .who-alt { margin: 0 0 12px; }
+.card .who-alt .linkbtn { font-size: 12.5px; color: var(--accent-text); padding: 0; min-height: 28px; text-align: left; }
+.check {
+  position: relative; display: flex; align-items: flex-start; gap: 10px;
+  min-height: 44px; padding: 8px 2px; margin: 2px 0 14px; cursor: pointer;
+  border-radius: 10px;
+}
+.check input { position: absolute; left: 2px; top: 9px; width: 22px; height: 22px; margin: 0; opacity: 0; cursor: pointer; z-index: 1; }
+.check-box {
+  pointer-events: none;
+  flex: none; width: 22px; height: 22px; border-radius: 6px;
+  border: 1.5px solid var(--line-control); background: var(--panel-2);
+  display: grid; place-items: center; color: var(--on-fill); margin-top: 0;
+  transition: background-color 150ms, border-color 150ms;
+}
+.check-box svg { width: 14px; height: 14px; stroke-width: 2.4; opacity: 0; }
+.check input:checked + .check-box { background: var(--fill); border-color: var(--fill); }
+.check input:checked + .check-box svg { opacity: 1; }
+.check input:focus-visible + .check-box { outline: 2px solid var(--ring); outline-offset: 2px; }
+.check-text { min-width: 0; }
+.check-label { display: block; font-size: 13.5px; font-weight: 550; color: var(--text); line-height: 1.35; }
+.check .hint { display: block; margin-top: 2px; }
+.consent-actions { display: grid; gap: 10px; margin-top: 4px; }
+.consent-actions + .fine { margin-top: 12px; }
+
+/* Connected apps rows */
+.rhost {
+  margin-top: 2px; font-family: var(--mono); font-size: 11.5px; line-height: 1.5;
+  color: var(--muted); overflow-wrap: anywhere; word-break: break-word;
+}
+.sec-hint { margin: 12px 0 0; padding-top: 10px; border-top: 1px solid var(--border); max-width: 68ch; }
+.empty-line { margin: 2px 0 0; font-size: 13px; color: var(--muted); line-height: 1.5; max-width: 62ch; }
+.rowitem .rmeta .sep { opacity: .6; }
+.rremember { margin-top: 3px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.rremember .sep { opacity: .6; }
+.dplate-skel { display: inline-block; width: 100%; height: 12px; vertical-align: middle; }
+
+/* Row action: neutral ghost (Rename) beside ghost-danger (Remove / Revoke) */
+.btn-ghost { height: 36px; padding: 0 10px; border: 0; background: transparent; color: var(--muted); font-size: 12.5px; font-weight: 550; }
+@media (hover: hover) and (pointer: fine) { .btn-ghost:hover:not(:disabled) { background: var(--tint-soft); color: var(--text); } }
+
+/* Passkey add (name before Add a passkey) + inline rename */
+.pk-add { display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap; width: 100%; }
+.pk-add .field { flex: 1 1 200px; margin-bottom: 0; max-width: 300px; }
+.pk-add .hint { width: 100%; margin: 0; }
+.pk-add-hint { margin: 8px 0 0; }
+.pk-renaming { display: block; }
+.pk-rename { display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap; }
+.pk-rename .field { flex: 1 1 200px; margin-bottom: 0; }
+.pk-rename-actions { flex: none; }
+.pk-renaming .rmeta { margin-top: 6px; }
 
 /* ---------- Responsive ---------- */
 @media (max-width: 979px) {
@@ -799,6 +865,22 @@ main { outline: none; }
   .qr-tile { width: 170px; height: 170px; }
   .theme-card { min-height: 48px; }
   .swatch { min-height: 46px; }
+  /* Part B */
+  .btn-ghost { min-height: 44px; font-size: 13px; }
+  .card .who-alt .linkbtn { min-height: 40px; }
+  .check { padding: 10px 0; }
+  .check input { top: 11px; }
+  .consent-actions .btn { width: 100%; }
+  .pk-add, .pk-rename { flex-direction: column; align-items: stretch; }
+  .pk-add .field, .pk-rename .field { max-width: none; flex: 0 0 auto; }
+  .pk-add .btn, .pk-rename .btn { width: 100%; }
+  .pk-rename-actions { width: 100%; flex-wrap: wrap; }
+  .pk-rename-actions .btn { flex: 1 1 0; width: auto; }
+  .kv .ractions .btn { min-height: 44px; }
+  .rhost { font-size: 11.5px; }
+  .rowitem .rowmain { flex-basis: 130px; }
+  .rowitem .ractions { gap: 2px; }
+  .rowitem .ractions .btn-ghost, .rowitem .ractions .btn-ghost-danger { padding: 0 8px; }
 }
 @media (max-width: 380px) {
   .host { display: none; }

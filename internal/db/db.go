@@ -123,6 +123,15 @@ func migrate(db *sql.DB) error {
 			expires_at  INTEGER NOT NULL
 		);
 
+		CREATE TABLE IF NOT EXISTS oauth_grants (
+			username     TEXT NOT NULL,
+			client_id    TEXT NOT NULL,
+			granted_at   INTEGER NOT NULL,
+			last_used_at INTEGER,
+			remember     INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (username, client_id)
+		);
+
 		CREATE TABLE IF NOT EXISTS pending_invites (
 			token       TEXT PRIMARY KEY,
 			invited_by  TEXT NOT NULL,

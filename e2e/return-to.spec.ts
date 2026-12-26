@@ -1,7 +1,7 @@
 // Return address after sign-in: only https addresses on this host and an allowed port.
 // Pure function test: no browser.
 import { test, expect } from "@playwright/test";
-import { returnTarget } from "../src/returnTo";
+import { returnTarget, parseAuthorizeTarget, authorizeTargetFromSearch } from "../src/returnTo";
 
 const HOST = "h.example";
 const q = (v: string) => `?return_to=${encodeURIComponent(v)}`;
@@ -70,6 +70,69 @@ test.describe("returnTarget", () => {
   test("returns null when longer than 2048", () => {
     const long = "https://h.example:8444/" + "a".repeat(2048);
     expect(long.length).toBeGreaterThan(2048);
+    expect(returnTarget(q(long), HOST)).toBeNull();
+  });
+});
+
+test.describe("returnTarget — authorize handoff", () => {
+  const auth = (qs = "client_id=chore-chart&redirect_uri=https%3A%2F%2Fh.example%2Fcb") =>
+    `https://h.example/accounts/authorize?${qs}`;
+  const q = (v: string) => `?return_to=${encodeURIComponent(v)}`;
+
+  test("accepts a same-host https authorize URL with client_id and redirect_uri", () => {
+    const u = auth() + "&response_type=code&code_challenge=abc&code_challenge_method=S256";
+    expect(returnTarget(q(u), HOST)).toBe(u);
+  });
+
+  test("normalises the authorize URL href", () => {
+    expect(returnTarget(q("https://H.EXAMPLE:443/accounts/authorize?client_id=c&redirect_uri=x"), HOST))
+      .toBe("https://h.example/accounts/authorize?client_id=c&redirect_uri=x");
+  });
+
+  test("accepts same-origin http localhost in dev/e2e", () => {
+    const u = "http://localhost:4001/accounts/authorize?client_id=c&redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fcb";
+    expect(returnTarget(q(u), "localhost", "http://localhost:4001")).toBe(u);
+  });
+
+  test("parses client_id and redirect_uri for the handoff", () => {
+    const raw = auth();
+    expect(parseAuthorizeTarget(raw, HOST)).toEqual({
+      url: raw,
+      clientId: "chore-chart",
+      redirectUri: "https://h.example/cb",
+    });
+    expect(authorizeTargetFromSearch(q(raw), HOST)).toEqual({
+      url: raw,
+      clientId: "chore-chart",
+      redirectUri: "https://h.example/cb",
+    });
+  });
+
+  const rejected: Record<string, string> = {
+    "wrong path /accounts/authorize/x": "https://h.example/accounts/authorize/x?client_id=c&redirect_uri=x",
+    "other host": "https://other.example/accounts/authorize?client_id=c&redirect_uri=x",
+    "port 443 vs different origin": "https://h.example:9443/accounts/authorize?client_id=c&redirect_uri=x",
+    "http non-localhost": "http://h.example/accounts/authorize?client_id=c&redirect_uri=x",
+    "missing client_id": "https://h.example/accounts/authorize?redirect_uri=x",
+    "missing redirect_uri": "https://h.example/accounts/authorize?client_id=c",
+    "empty client_id": "https://h.example/accounts/authorize?client_id=&redirect_uri=x",
+    "userinfo": "https://u@h.example/accounts/authorize?client_id=c&redirect_uri=x",
+    "other /accounts path": "https://h.example/accounts/account?client_id=c&redirect_uri=x",
+  };
+  for (const [name, value] of Object.entries(rejected)) {
+    test(`rejects authorize URL: ${name}`, () => {
+      expect(returnTarget(q(value), HOST)).toBeNull();
+      expect(parseAuthorizeTarget(value, HOST)).toBeNull();
+    });
+  }
+
+  test("rejects same-origin http on a different port", () => {
+    const u = "http://localhost:4002/accounts/authorize?client_id=c&redirect_uri=x";
+    expect(returnTarget(q(u), "localhost", "http://localhost:4001")).toBeNull();
+  });
+
+  test("authorize URL longer than 2048 is rejected", () => {
+    const long = auth("client_id=" + "a".repeat(2100) + "&redirect_uri=x");
     expect(returnTarget(q(long), HOST)).toBeNull();
   });
 });

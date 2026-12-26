@@ -66,7 +66,7 @@ test.describe("/api/mcp-client", () => {
       );
 
     expect((await authorize(otherUri)).status()).toBe(400);
-    expect((await authorize("http://localhost:3000/auth/callback")).ok()).toBe(true);
+    expect((await authorize("http://localhost:3000/auth/callback")).status()).toBe(302);
   });
 
   test("POST with another client's valid credentials returns 403", async ({ request }) => {

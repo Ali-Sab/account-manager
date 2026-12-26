@@ -86,6 +86,24 @@ type OAuthRefreshToken struct {
 	ExpiresAt int64
 }
 
+type OAuthGrant struct {
+	Username   string
+	ClientID   string
+	GrantedAt  int64
+	LastUsedAt *int64
+	Remember   bool
+}
+
+// OAuthGrantApp is a grant joined with its registered client for Connected apps.
+type OAuthGrantApp struct {
+	ClientID    string
+	Name        string
+	RedirectURI string
+	GrantedAt   int64
+	LastUsedAt  *int64
+	Remember    bool
+}
+
 type PendingInvite struct {
 	Token      string
 	InvitedBy  string
@@ -406,6 +424,19 @@ func DeleteAllPasskeysByUser(db *sql.DB, username string) error {
 	return err
 }
 
+// UpdatePasskeyNameForUser renames a passkey only when it belongs to username.
+// found is false when no row matched.
+func UpdatePasskeyNameForUser(db *sql.DB, credentialID, username, name string) (bool, error) {
+	res, err := db.Exec(
+		"UPDATE passkey_credentials SET device_name = ? WHERE credential_id = ? AND username = ?",
+		name, credentialID, username)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
 func DeleteOAuthRefreshTokensByUser(db *sql.DB, username string) error {
 	_, err := db.Exec("DELETE FROM oauth_refresh_tokens WHERE username = ?", username)
 	return err
@@ -679,6 +710,147 @@ func GetAndRotateOAuthRefreshToken(db *sql.DB, tokenHash string) (*OAuthRefreshT
 		return nil, nil
 	}
 	return &r, tx.Commit()
+}
+
+// ─── OAuth grants (per-user consent) ──────────────────────────────────────────
+
+func GetOAuthGrant(db *sql.DB, username, clientID string) (*OAuthGrant, error) {
+	var g OAuthGrant
+	var remember int
+	var last sql.NullInt64
+	err := db.QueryRow(`
+		SELECT username, client_id, granted_at, last_used_at, remember
+		FROM oauth_grants WHERE username = ? AND client_id = ?`, username, clientID).
+		Scan(&g.Username, &g.ClientID, &g.GrantedAt, &last, &remember)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	g.Remember = remember == 1
+	if last.Valid {
+		v := last.Int64
+		g.LastUsedAt = &v
+	}
+	return &g, nil
+}
+
+// UpsertOAuthGrant records a consent decision. granted_at is set on insert and
+// kept on update; last_used_at is set to now every time.
+func UpsertOAuthGrant(db *sql.DB, username, clientID string, remember bool, nowMillis int64) error {
+	rem := 0
+	if remember {
+		rem = 1
+	}
+	_, err := db.Exec(`
+		INSERT INTO oauth_grants (username, client_id, granted_at, last_used_at, remember)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(username, client_id) DO UPDATE SET
+			last_used_at = excluded.last_used_at,
+			remember = excluded.remember`,
+		username, clientID, nowMillis, nowMillis, rem)
+	return err
+}
+
+// TouchOAuthGrant updates last_used_at for an existing grant.
+func TouchOAuthGrant(db *sql.DB, username, clientID string, nowMillis int64) error {
+	_, err := db.Exec(
+		"UPDATE oauth_grants SET last_used_at = ? WHERE username = ? AND client_id = ?",
+		nowMillis, username, clientID)
+	return err
+}
+
+// ListOAuthGrantsByUser joins each grant with its OAuth client for Connected apps.
+// redirectUri is the client's first registered redirect URI.
+func ListOAuthGrantsByUser(db *sql.DB, username string) ([]OAuthGrantApp, error) {
+	rows, err := db.Query(`
+		SELECT g.client_id, COALESCE(c.name, ''), COALESCE(c.redirect_uris, '{}'),
+		       g.granted_at, g.last_used_at, g.remember
+		FROM oauth_grants g
+		LEFT JOIN oauth_clients c ON c.client_id = g.client_id
+		WHERE g.username = ?
+		ORDER BY COALESCE(g.last_used_at, g.granted_at) DESC, g.client_id ASC`, username)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []OAuthGrantApp
+	for rows.Next() {
+		var a OAuthGrantApp
+		var uris string
+		var last sql.NullInt64
+		var remember int
+		if err := rows.Scan(&a.ClientID, &a.Name, &uris, &a.GrantedAt, &last, &remember); err != nil {
+			return nil, err
+		}
+		var list []string
+		_ = json.Unmarshal([]byte(uris), &list)
+		if len(list) > 0 {
+			a.RedirectURI = list[0]
+		}
+		if a.Name == "" {
+			a.Name = a.ClientID
+		}
+		if last.Valid {
+			v := last.Int64
+			a.LastUsedAt = &v
+		}
+		a.Remember = remember == 1
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// DeleteOAuthGrantAndTokens removes a user's grant, every refresh token and
+// every unconsumed auth code for one client, in one transaction.
+func DeleteOAuthGrantAndTokens(db *sql.DB, username, clientID string) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if _, err := tx.Exec("DELETE FROM oauth_grants WHERE username = ? AND client_id = ?", username, clientID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM oauth_refresh_tokens WHERE username = ? AND client_id = ?", username, clientID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM oauth_auth_codes WHERE username = ? AND client_id = ? AND used = 0", username, clientID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func DeleteOAuthGrantsByUser(db *sql.DB, username string) error {
+	_, err := db.Exec("DELETE FROM oauth_grants WHERE username = ?", username)
+	return err
+}
+
+// ClearAllSessionsAndTokens revokes every browser session, OAuth refresh token
+// and auth code. Used by signing-key rotation (global sign-out).
+func ClearAllSessionsAndTokens(db *sql.DB) (sessions, oauthRefresh, authCodes int64, err error) {
+	tx, err := db.Begin()
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	res, err := tx.Exec("DELETE FROM refresh_tokens")
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	sessions, _ = res.RowsAffected()
+	res, err = tx.Exec("DELETE FROM oauth_refresh_tokens")
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	oauthRefresh, _ = res.RowsAffected()
+	res, err = tx.Exec("DELETE FROM oauth_auth_codes")
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	authCodes, _ = res.RowsAffected()
+	return sessions, oauthRefresh, authCodes, tx.Commit()
 }
 
 // ─── Pending invites ──────────────────────────────────────────────────────────

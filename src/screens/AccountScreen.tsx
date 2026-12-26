@@ -5,6 +5,7 @@ import { Shell } from "../components/AuthShell";
 import { Field } from "../components/Field";
 import { Alert, Badge, Codes, CopyButton, Meter } from "../components/ui";
 import { IconChevron } from "../components/icons";
+import { isTransportMessage } from "../errors";
 
 function b64urlToBuffer(b64: string): ArrayBuffer {
   const b64std = b64.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(b64.length / 4) * 4, "=");
@@ -41,6 +42,15 @@ interface UserEntry {
   username: string;
   isAdmin: boolean;
   createdAt: number;
+}
+
+interface ConnectedApp {
+  clientId: string;
+  name: string;
+  redirectUri: string;
+  grantedAt: string;
+  lastUsedAt: string | null;
+  remember: boolean;
 }
 
 function Section({
@@ -92,6 +102,8 @@ export function AccountScreen() {
   const [emailError, setEmailError] = useState("");
   const [emailRemoved, setEmailRemoved] = useState(false);
   const [pendingEmail, setPendingEmail] = useState("");
+  const [emailResendState, setEmailResendState] = useState<"idle" | "sending" | "sent" | "error">("idle");
+  const [resendLeft, setResendLeft] = useState(0);
 
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
@@ -104,7 +116,18 @@ export function AccountScreen() {
 
   const [addingPasskey, setAddingPasskey] = useState(false);
   const [passkeyError, setPasskeyError] = useState("");
+  const [pkErrorField, setPkErrorField] = useState<"add" | "rename" | null>(null);
+  const [pkAddName, setPkAddName] = useState("");
   const [confirmRemovePasskey, setConfirmRemovePasskey] = useState<string | null>(null);
+  const [renameId, setRenameId] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState("");
+  const [renameSaving, setRenameSaving] = useState(false);
+
+  const [apps, setApps] = useState<ConnectedApp[]>([]);
+  const [appsError, setAppsError] = useState("");
+  const [appsLoading, setAppsLoading] = useState(false);
+  const [confirmRevokeApp, setConfirmRevokeApp] = useState<string | null>(null);
+  const [appsAlert, setAppsAlert] = useState<{ kind: "ok" | "danger"; text: string } | null>(null);
 
   const [confirmDeleteUser, setConfirmDeleteUser] = useState<string | null>(null);
   const [userError, setUserError] = useState("");
@@ -122,6 +145,8 @@ export function AccountScreen() {
   const pwNew2Ref = useRef<HTMLInputElement>(null);
   const inviteUrlRef = useRef<HTMLElement>(null);
   const deletePwRef = useRef<HTMLInputElement>(null);
+  const pkAddNameRef = useRef<HTMLInputElement>(null);
+  const pkRenameRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => { void loadData(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -129,14 +154,30 @@ export function AccountScreen() {
     if (inviteURL) inviteUrlRef.current?.focus();
   }, [inviteURL]);
 
+  useEffect(() => {
+    if (renameId) {
+      requestAnimationFrame(() => {
+        pkRenameRef.current?.focus();
+        pkRenameRef.current?.select();
+      });
+    }
+  }, [renameId]);
+
+  useEffect(() => {
+    if (resendLeft <= 0) return;
+    const t = window.setTimeout(() => setResendLeft(n => (n > 0 ? n - 1 : 0)), 1000);
+    return () => window.clearTimeout(t);
+  }, [resendLeft]);
+
   async function loadData() {
     setLoading(true);
     setLoadFailed(false);
-    const [pkData, rcData, meData, pendingData] = await Promise.all([
+    const [pkData, rcData, meData, pendingData, appsData] = await Promise.all([
       api("GET", "/api/webauthn/credentials"),
       api("GET", "/api/auth/recovery-codes/count"),
       api("GET", "/api/auth/me"),
       api("GET", "/api/auth/email/pending"),
+      api("GET", "/api/account/apps"),
     ]);
     if (
       meData.error || typeof meData.username !== "string" ||
@@ -149,6 +190,12 @@ export function AccountScreen() {
     }
     if (Array.isArray(pkData)) setPasskeys(pkData as unknown as Passkey[]);
     if (typeof rcData.remaining === "number") setRecoveryCount(rcData.remaining);
+    if (Array.isArray(appsData.apps)) {
+      setApps(appsData.apps as unknown as ConnectedApp[]);
+      setAppsError("");
+    } else {
+      setAppsError("Can’t load your connected apps. Check your connection and try again.");
+    }
     setCurrentUsername(meData.username);
     setCurrentEmail(typeof meData.email === "string" ? meData.email : "");
     setPendingEmail(typeof pendingData.email === "string" ? pendingData.email : "");
@@ -164,14 +211,33 @@ export function AccountScreen() {
 
   async function removePasskey(id: string) {
     setPasskeyError("");
+    setPkErrorField(null);
     const data = await api("DELETE", `/api/webauthn/credentials/${encodeURIComponent(id)}`);
     if (data.error) { setPasskeyError(data.error as string); return; }
     setPasskeys(ps => ps.filter(p => p.credentialId !== id));
     setConfirmRemovePasskey(null);
   }
 
-  async function addPasskey() {
+  function runeCount(v: string): number {
+    return Array.from(v).length;
+  }
+
+  function submitPasskeyAdd() {
     setPasskeyError("");
+    setPkErrorField(null);
+    const name = pkAddName.trim();
+    if (runeCount(name) > 40) {
+      setPasskeyError("That name is too long. Use 40 characters or fewer.");
+      setPkErrorField("add");
+      requestAnimationFrame(() => pkAddNameRef.current?.focus());
+      return;
+    }
+    void addPasskey(name);
+  }
+
+  async function addPasskey(name: string) {
+    setPasskeyError("");
+    setPkErrorField(null);
     setAddingPasskey(true);
     try {
       const opts = await api("POST", "/api/webauthn/add-device/start");
@@ -205,10 +271,19 @@ export function AccountScreen() {
         },
       };
 
-      const result = await api("POST", "/api/webauthn/add-device/finish", body);
-      if (result.error) { setPasskeyError(result.error as string); return; }
+      const result = await api("POST", "/api/webauthn/add-device/finish", name ? { ...body, name } : body);
+      if (result.error) {
+        const msg = result.error as string;
+        setPasskeyError(msg);
+        if (msg === "That name is too long. Use 40 characters or fewer.") {
+          setPkErrorField("add");
+          requestAnimationFrame(() => pkAddNameRef.current?.focus());
+        }
+        return;
+      }
       const pkData = await api("GET", "/api/webauthn/credentials");
       if (Array.isArray(pkData)) setPasskeys(pkData as unknown as Passkey[]);
+      setPkAddName("");
     } catch (e) {
       const err = e as { name?: string; message?: string };
       if (err.name === "NotAllowedError") {
@@ -219,6 +294,83 @@ export function AccountScreen() {
     } finally {
       setAddingPasskey(false);
     }
+  }
+
+  function openRename(pk: Passkey) {
+    setRenameId(pk.credentialId);
+    setRenameValue(pk.deviceName);
+    setPasskeyError("");
+    setPkErrorField(null);
+    setConfirmRemovePasskey(null);
+  }
+
+  function cancelRename() {
+    setRenameId(null);
+    setRenameValue("");
+    setPasskeyError("");
+    setPkErrorField(null);
+  }
+
+  async function submitRename(id: string) {
+    setPasskeyError("");
+    setPkErrorField(null);
+    const name = renameValue.trim();
+    if (!name) {
+      setPasskeyError("Enter a name for this passkey.");
+      setPkErrorField("rename");
+      requestAnimationFrame(() => pkRenameRef.current?.focus());
+      return;
+    }
+    if (runeCount(name) > 40) {
+      setPasskeyError("That name is too long. Use 40 characters or fewer.");
+      setPkErrorField("rename");
+      requestAnimationFrame(() => pkRenameRef.current?.focus());
+      return;
+    }
+    setRenameSaving(true);
+    try {
+      const data = await api("PATCH", `/api/webauthn/credentials/${encodeURIComponent(id)}`, { name });
+      if (data.error) {
+        const raw = data.error as string;
+        setPasskeyError(raw === "Passkey not found" ? "That passkey no longer exists. Reload the page." : raw);
+        setPkErrorField("rename");
+        requestAnimationFrame(() => pkRenameRef.current?.focus());
+        return;
+      }
+      setPasskeys(ps => ps.map(p => (p.credentialId === id ? { ...p, deviceName: name } : p)));
+      cancelRename();
+    } finally {
+      setRenameSaving(false);
+    }
+  }
+
+  async function loadApps() {
+    setAppsLoading(true);
+    setAppsError("");
+    const data = await api("GET", "/api/account/apps");
+    if (Array.isArray(data.apps)) {
+      setApps(data.apps as unknown as ConnectedApp[]);
+    } else {
+      setAppsError("Can’t load your connected apps. Check your connection and try again.");
+    }
+    setAppsLoading(false);
+  }
+
+  async function revokeApp(app: ConnectedApp) {
+    setAppsAlert(null);
+    const data = await api("DELETE", `/api/account/apps/${encodeURIComponent(app.clientId)}`);
+    if (data.error) {
+      const raw = typeof data.error === "string" ? data.error : "";
+      const text = !raw || isTransportMessage(raw) || /^failed to revoke access$/i.test(raw)
+        ? "That didn’t go through. Try again."
+        : raw;
+      setAppsAlert({ kind: "danger", text });
+      setConfirmRevokeApp(null);
+      return;
+    }
+    setApps(as => as.filter(a => a.clientId !== app.clientId));
+    setConfirmRevokeApp(null);
+    setAppsAlert({ kind: "ok", text: `Access revoked for ${app.name}. It can no longer get new access.` });
   }
 
   async function changePassword() {
@@ -257,6 +409,8 @@ export function AccountScreen() {
     const data = await api("PUT", "/api/auth/email", { email: em });
     if (data.error) { setEmailError(data.error as string); return; }
     setEditingEmail(false);
+    setEmailResendState("idle");
+    setResendLeft(0);
     if (data.pending) {
       setPendingEmail(em);
     } else {
@@ -271,6 +425,22 @@ export function AccountScreen() {
     const data = await api("DELETE", "/api/auth/email/pending");
     if (data.error) { setEmailError(data.error as string); return; }
     setPendingEmail("");
+    setEmailResendState("idle");
+    setResendLeft(0);
+  }
+
+  async function resendVerification() {
+    if (!pendingEmail || emailResendState === "sending" || resendLeft > 0) return;
+    setEmailError("");
+    setEmailResendState("sending");
+    const data = await api("PUT", "/api/auth/email", { email: pendingEmail });
+    if (data.error) {
+      setEmailResendState("error");
+      setEmailError("We couldn’t send the link. Try again in a moment.");
+      return;
+    }
+    setEmailResendState("sent");
+    setResendLeft(30);
   }
 
   async function deleteUser(username: string) {
@@ -347,17 +517,25 @@ export function AccountScreen() {
       desc="A passkey lets you sign in with your fingerprint, face, screen lock or a security key — no password to type."
       foot={
         <>
-          <button
-            type="button" className="btn btn-quiet" onClick={() => { void addPasskey(); }}
-            disabled={addingPasskey} aria-busy={addingPasskey ? "true" : undefined}
-          >
-            {addingPasskey ? "Adding…" : "Add a passkey"}
-          </button>
-          {addingPasskey && <span className="hint" style={{ margin: 0 }}>Finish the prompt from your browser or security key.</span>}
+          <form className="pk-add" onSubmit={e => { e.preventDefault(); submitPasskeyAdd(); }} noValidate>
+            <Field
+              id="pkAddName" label="Passkey name" opt="(optional)" value={pkAddName}
+              onChange={setPkAddName} maxLength={40} placeholder="e.g. This iPhone"
+              autoComplete="off" autoCapitalize="sentences" enterKeyHint="done"
+              invalid={pkErrorField === "add"} alertId="pk-alert" inputRef={pkAddNameRef}
+            />
+            <button
+              type="submit" className="btn btn-quiet"
+              disabled={addingPasskey} aria-busy={addingPasskey ? "true" : undefined}
+            >
+              {addingPasskey ? "Adding…" : "Add a passkey"}
+            </button>
+          </form>
+          {addingPasskey && <p className="hint pk-add-hint">Finish the prompt from your browser or security key.</p>}
         </>
       }
     >
-      {passkeyError && <Alert kind="danger" id="passkey-alert">{passkeyError}</Alert>}
+      {passkeyError && <Alert kind="danger" id="pk-alert">{passkeyError}</Alert>}
       {passkeys.length === 0 ? (
         <p className="sec-desc" style={{ marginBottom: 0 }}>
           No passkeys yet. Add one to sign in with your fingerprint, face or screen lock instead of your password.
@@ -366,7 +544,29 @@ export function AccountScreen() {
         <div className="rowlist">
           {passkeys.map(pk => {
             const confirming = confirmRemovePasskey === pk.credentialId;
+            const renaming = renameId === pk.credentialId;
             const lastOne = passkeys.length === 1;
+            if (renaming) {
+              return (
+                <div className="rowitem pk-renaming" key={pk.credentialId}>
+                  <form className="pk-rename" onSubmit={e => { e.preventDefault(); void submitRename(pk.credentialId); }} noValidate>
+                    <Field
+                      id="pkName" label="Passkey name" value={renameValue} onChange={setRenameValue}
+                      maxLength={40} autoComplete="off" autoCapitalize="sentences" enterKeyHint="done"
+                      invalid={pkErrorField === "rename"} alertId="pk-alert" inputRef={pkRenameRef}
+                      onKeyDown={e => { if (e.key === "Escape") { e.preventDefault(); cancelRename(); } }}
+                    />
+                    <div className="btn-row pk-rename-actions">
+                      <button type="submit" className="btn btn-primary btn-sm" disabled={renameSaving} aria-busy={renameSaving ? "true" : undefined}>
+                        Save
+                      </button>
+                      <button type="button" className="btn btn-quiet btn-sm" onClick={cancelRename}>Cancel</button>
+                    </div>
+                  </form>
+                  <div className="rmeta">Added {formatDate(pk.createdAt)}</div>
+                </div>
+              );
+            }
             return (
               <div key={pk.credentialId}>
                 <div className="rowitem">
@@ -377,9 +577,16 @@ export function AccountScreen() {
                   {!confirming && (
                     <div className="ractions">
                       <button
+                        type="button" className="btn btn-ghost btn-sm"
+                        aria-label={`Rename ${pk.deviceName}`}
+                        onClick={() => openRename(pk)}
+                      >
+                        Rename
+                      </button>
+                      <button
                         type="button" className="btn btn-ghost-danger btn-sm"
                         aria-label={`Remove ${pk.deviceName}`}
-                        onClick={() => setConfirmRemovePasskey(pk.credentialId)}
+                        onClick={() => { setConfirmRemovePasskey(pk.credentialId); setPasskeyError(""); setPkErrorField(null); }}
                       >
                         Remove
                       </button>
@@ -518,9 +725,22 @@ export function AccountScreen() {
         </form>
       ) : pendingEmail ? (
         <>
+          {emailResendState === "sent" && (
+            <Alert kind="ok" id="email-alert">
+              New link sent to <strong>{pendingEmail}</strong>. It expires in 24 hours and replaces the earlier link.
+            </Alert>
+          )}
           <div className="kv">
             <span className="val">{pendingEmail} <Badge>Unverified</Badge></span>
             <span className="ractions">
+              <button
+                type="button" className="btn btn-quiet btn-sm"
+                onClick={() => { void resendVerification(); }}
+                disabled={emailResendState === "sending" || resendLeft > 0}
+                aria-busy={emailResendState === "sending" ? "true" : undefined}
+              >
+                {emailResendState === "sending" ? "Sending…" : resendLeft > 0 ? `Resend in ${resendLeft}s` : "Resend link"}
+              </button>
               <button type="button" className="btn btn-quiet btn-sm" onClick={() => { void cancelPendingEmail(); }}>Cancel</button>
             </span>
           </div>
@@ -543,6 +763,97 @@ export function AccountScreen() {
           {emailRemoved && (
             <div className="mt-12"><Alert kind="ok">Email removed.</Alert></div>
           )}
+        </>
+      )}
+    </Section>
+  );
+
+  const appsSection = (
+    <Section
+      id="apps"
+      title="Connected apps"
+      meta={!appsLoading && !appsError && apps.length > 0 ? `${apps.length} ${apps.length === 1 ? "app" : "apps"}` : undefined}
+      desc="Apps you allowed to use your homelab account. They can see your username and whether you’re an admin — never your password, email or passkeys."
+      busy={appsLoading}
+    >
+      {appsAlert && (
+        <Alert kind={appsAlert.kind} id="apps-alert">{appsAlert.text}</Alert>
+      )}
+      {appsError && (
+        <>
+          <Alert kind="danger" id="apps-alert">Can’t load your connected apps. Check your connection and try again.</Alert>
+          <div className="btn-row">
+            <button type="button" className="btn btn-quiet btn-sm" onClick={() => { void loadApps(); }}>Try again</button>
+          </div>
+        </>
+      )}
+      {!appsError && appsLoading && (
+        <>
+          <span className="skel skel-line w100" /><span className="skel skel-line w80" />
+        </>
+      )}
+      {!appsError && !appsLoading && apps.length === 0 && (
+        <p className="empty-line">No connected apps yet. When you allow an app to use your account, it shows up here.</p>
+      )}
+      {!appsError && !appsLoading && apps.length > 0 && (
+        <>
+          <div className="rowlist">
+            {apps.map(app => {
+              const confirming = confirmRevokeApp === app.clientId;
+              return (
+                <div key={app.clientId}>
+                  <div className="rowitem">
+                    <div className="rowmain">
+                      <div className="rtitle">{app.name}</div>
+                      <div className="rhost">{app.redirectUri}</div>
+                      <div className="rmeta">
+                        Allowed {formatDate(app.grantedAt)}
+                        {app.lastUsedAt && (
+                          <> <span className="sep">·</span> Last used {formatDate(app.lastUsedAt)}</>
+                        )}
+                      </div>
+                      <div className="rremember">
+                        {app.remember ? (
+                          <>Remembered <span className="sep">·</span> skips the consent screen next time</>
+                        ) : (
+                          "Asks each time"
+                        )}
+                      </div>
+                    </div>
+                    {!confirming && (
+                      <div className="ractions">
+                        <button
+                          type="button" className="btn btn-ghost-danger btn-sm"
+                          aria-label={`Revoke ${app.name}`}
+                          onClick={() => { setConfirmRevokeApp(app.clientId); setAppsAlert(null); }}
+                        >
+                          Revoke
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  {confirming && (
+                    <div className="confirm" role="group" aria-label={`Confirm revoke ${app.name}`}>
+                      <span className="ctext">
+                        <strong>Revoke {app.name}?</strong>{" "}
+                        {app.name} will ask to use your account again next time you open it. Revoking doesn’t sign you out of {app.name}.
+                      </span>
+                      <button
+                        type="button" className="btn btn-danger-fill btn-sm"
+                        onClick={() => { void revokeApp(app); }}
+                      >
+                        Revoke access
+                      </button>
+                      <button type="button" className="btn btn-quiet btn-sm" onClick={() => setConfirmRevokeApp(null)}>
+                        Cancel
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          <p className="hint sec-hint">Revoking stops new access. An app keeps any token it already has until it expires — within 15 minutes.</p>
         </>
       )}
     </Section>
@@ -692,6 +1003,9 @@ export function AccountScreen() {
           <Section id="password" title="Password" busy>
             <span className="skel skel-line w100" /><span className="skel skel-line w100" />
           </Section>
+          <Section id="apps" title="Connected apps" busy>
+            <span className="skel skel-line w100" /><span className="skel skel-line w80" />
+          </Section>
         </div>
       </div>
     );
@@ -718,6 +1032,7 @@ export function AccountScreen() {
             {recoverySection}
             {passwordSection}
             {emailSection}
+            {appsSection}
             {usersSection}
             {deleteSection}
           </div>

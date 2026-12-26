@@ -105,21 +105,6 @@ func postReset(t *testing.T, router http.Handler, token, newPassword, code strin
 		jsonBody(t, map[string]string{"token": token, "newPassword": newPassword, "totpCode": code}), nil, nil)
 }
 
-func postAuthorize(t *testing.T, router http.Handler, clientID, username, password, code string) *httptest.ResponseRecorder {
-	t.Helper()
-	_, challenge := buildPKCE()
-	return doFormRequest(t, router, http.MethodPost, "/authorize", url.Values{
-		"client_id":             {clientID},
-		"redirect_uri":          {"http://localhost:3000/cb"},
-		"code_challenge":        {challenge},
-		"code_challenge_method": {"S256"},
-		"decision":              {"allow"},
-		"username":              {username},
-		"password":              {password},
-		"totp":                  {code},
-	}, nil, nil)
-}
-
 // postToken sends a token request with a grant type that does not exist, so an
 // authenticated client gets 400. An empty remoteAddr keeps the default peer.
 func postToken(router http.Handler, clientID, secret, remoteAddr string) *httptest.ResponseRecorder {
@@ -370,99 +355,6 @@ func TestLimits_ResetPassword_SuccessReleases(t *testing.T) {
 
 	wantStatus(t, "valid reset", postReset(t, router, "releaseresettoken", "brandnewpass123", validTOTP(t, secret)), http.StatusOK)
 	wantStatus(t, "valid MFA", postMFA(t, app, router, username, validTOTP(t, secret)), http.StatusOK)
-}
-
-// ─── AuthorizePOST ────────────────────────────────────────────────────────────
-
-func TestLimits_AuthorizePOST_AccountLimit(t *testing.T) {
-	app := newSecondFactorApp(t, 2)
-	router := buildRouter(app)
-	clientID, _ := seedOAuthClient(t, app)
-	username, password, secret := seedAccount(t, app.DB)
-
-	for i := 0; i < 2; i++ {
-		w := postAuthorize(t, router, clientID, username, password, wrongTOTP)
-		wantStatus(t, "wrong TOTP", w, http.StatusOK)
-		if !strings.Contains(w.Body.String(), authorizeWrongTOTPText) {
-			t.Fatal("expected authenticator code error message")
-		}
-	}
-
-	w := postAuthorize(t, router, clientID, username, password, validTOTP(t, secret))
-	wantStatus(t, "valid while blocked", w, http.StatusOK)
-	if !strings.Contains(w.Body.String(), "Too many attempts. Try again in 15 minutes.") {
-		t.Errorf("expected limit message in the page: %s", w.Body.String())
-	}
-	if loc := w.Header().Get("Location"); loc != "" {
-		t.Errorf("want no Location header, got %q", loc)
-	}
-	var codes int
-	if err := app.DB.QueryRow("SELECT COUNT(*) FROM oauth_auth_codes").Scan(&codes); err != nil {
-		t.Fatalf("count auth codes: %v", err)
-	}
-	if codes != 0 {
-		t.Errorf("want no saved auth code, got %d", codes)
-	}
-}
-
-func TestLimits_AuthorizePOST_SuccessReleases(t *testing.T) {
-	app := newSecondFactorApp(t, 1)
-	router := buildRouter(app)
-	clientID, _ := seedOAuthClient(t, app)
-	username, password, secret := seedAccount(t, app.DB)
-
-	for i := 0; i < 2; i++ {
-		wantStatus(t, "valid", postAuthorize(t, router, clientID, username, password, validTOTP(t, secret)), http.StatusFound)
-	}
-	wantStatus(t, "wrong TOTP", postAuthorize(t, router, clientID, username, password, wrongTOTP), http.StatusOK)
-	w := postAuthorize(t, router, clientID, username, password, validTOTP(t, secret))
-	wantStatus(t, "valid while blocked", w, http.StatusOK)
-	if !strings.Contains(w.Body.String(), tooManyText) {
-		t.Error("expected limit message in the page")
-	}
-}
-
-func TestLimits_AuthorizePOST_WrongPasswordNotCounted(t *testing.T) {
-	app := newSecondFactorApp(t, 1)
-	router := buildRouter(app)
-	clientID, _ := seedOAuthClient(t, app)
-	username, password, secret := seedAccount(t, app.DB)
-
-	for i := 0; i < 2; i++ {
-		w := postAuthorize(t, router, clientID, username, "wrongpass", wrongTOTP)
-		if !strings.Contains(w.Body.String(), "Incorrect username or password.") {
-			t.Fatal("expected password error message")
-		}
-	}
-	w := postAuthorize(t, router, clientID, username, password, wrongTOTP)
-	if !strings.Contains(w.Body.String(), authorizeWrongTOTPText) {
-		t.Fatalf("expected authenticator code error message: %s", w.Body.String())
-	}
-	w = postAuthorize(t, router, clientID, username, password, validTOTP(t, secret))
-	wantStatus(t, "valid while blocked", w, http.StatusOK)
-	if !strings.Contains(w.Body.String(), tooManyText) {
-		t.Error("expected limit message in the page")
-	}
-}
-
-func TestLimits_AuthorizePOST_WrongPasswordWhileBlocked(t *testing.T) {
-	app := newSecondFactorApp(t, 2)
-	router := buildRouter(app)
-	clientID, _ := seedOAuthClient(t, app)
-	username, _, secret := seedAccount(t, app.DB)
-
-	wantStatus(t, "wrong MFA 1", postMFA(t, app, router, username, wrongTOTP), http.StatusUnauthorized)
-	wantStatus(t, "wrong MFA 2", postMFA(t, app, router, username, wrongTOTP), http.StatusUnauthorized)
-	wantStatus(t, "account is blocked", postMFA(t, app, router, username, validTOTP(t, secret)), http.StatusTooManyRequests)
-
-	w := postAuthorize(t, router, clientID, username, "wrongpass", validTOTP(t, secret))
-	wantStatus(t, "wrong password", w, http.StatusOK)
-	if !strings.Contains(w.Body.String(), "Incorrect username or password.") {
-		t.Error("expected password error message")
-	}
-	if strings.Contains(w.Body.String(), tooManyText) {
-		t.Error("a wrong password must not show the limit message")
-	}
 }
 
 // ─── Client authentication ────────────────────────────────────────────────────

@@ -81,14 +81,17 @@ Then visit `/accounts/` to complete the setup wizard (username, optional email, 
 Users can manage their own account from **Account Settings** (the React SPA):
 
 - Change password (requires current password)
-- Add / remove passkeys (WebAuthn)
-- Set or update email address
+- Add / rename / remove passkeys (WebAuthn) — optional name, default `Device <n>`
+- Set, update, resend verification or cancel a pending email address
 - Regenerate TOTP recovery codes
-- **Delete account** — permanently removes the account and all associated sessions, passkeys, and OAuth tokens. Requires password confirmation. This cannot be undone.
+- **Connected apps** — list every app you allowed, and revoke its grant (deletes the grant, your refresh tokens for that client and unconsumed auth codes)
+- **Delete account** — permanently removes the account and all associated sessions, passkeys, OAuth grants and tokens. Requires password confirmation. This cannot be undone.
 
-Admins can delete other users via `DELETE /api/admin/users/:username`. This also clears all their sessions, passkeys, OAuth tokens, and pending reset tokens.
+Admins can delete other users via `DELETE /api/admin/users/:username`. This also clears all their sessions, passkeys, OAuth grants, OAuth tokens, and pending reset tokens.
 
 ---
+
+Passkeys can be named when added: `POST /api/webauthn/add-device/finish` accepts an optional `name` field alongside the WebAuthn credential (trimmed, max 40 code points; empty or absent stores `Device <n>`).
 
 ## Password reset (SMTP)
 
@@ -140,20 +143,41 @@ Tokens are RS256 JWTs signed with `DATA_DIR/keys/private.pem`.
 
 | Audience | Issued to | Expiry | Verified by |
 |---|---|---|---|
-| `account-manager` | account-manager React SPA | 1 h | account-manager |
-| `gamebacklog` | game-backlog service | 1 h | game-backlog |
-| `service-manager` | service-manager | 1 h | service-manager |
-| `chore-chart` | chore-chart | 1 h | chore-chart |
-| `claude-portal` | claude-portal | 1 h | claude-portal |
-| `pi-health` | pi-health | 1 h | pi-health |
-| `cloud-backup` | cloud-backup web + desktop | 1 h | cloud-backup-server |
-| `mcp` | Claude.ai via MCP connector | 30 d | game-backlog MCP server |
+| `account-manager` | account-manager React SPA | 15 min | account-manager |
+| `gamebacklog` | game-backlog service | 15 min | game-backlog |
+| `service-manager` | service-manager | 15 min | service-manager |
+| `chore-chart` | chore-chart | 15 min | chore-chart |
+| `claude-portal` | claude-portal | 15 min | claude-portal |
+| `pi-health` | pi-health | 15 min | pi-health |
+| `cloud-backup` | cloud-backup web + desktop | 15 min | cloud-backup-server |
+| `mcp` | Claude.ai via MCP connector | 15 min | game-backlog MCP server |
 
 OAuth access tokens issued by `/token` to the admin user carry `"admin": true` on every audience; other users' tokens carry no `admin` claim. The flag is re-read on every refresh. Discovery lists `admin` and `uid` in `claims_supported`.
 
 OAuth access tokens also carry `uid` (`users.id`, never reused). Password change, password reset and account deletion revoke the auth codes and refresh tokens of both `cloud-backup` clients before the change and again after it, and send their back-channel logout with reason `password_changed`, `password_reset` or `account_deleted`. The change fails (HTTP 500) if the first revoke fails. A plain sign-out deletes every client's OAuth refresh tokens except `cloud-backup-device` and sends reason `logout`. `/token` returns 500 `server_error`, not `invalid_grant`, on database errors.
 
-The public key is exposed at `GET /.well-known/jwks.json`. Relying parties fetch it at startup or via the `ACCOUNT_MANAGER_PUBLIC_KEY` env var (PEM contents of `data/keys/public.pem`).
+Access tokens (OAuth apps and MCP clients alike) and Account Manager browser access tokens last **15 minutes**. Refresh tokens are unchanged: browser sessions last 30 days and OAuth refresh tokens 365 days (rotating on every use). A revoked grant stops new codes and refresh tokens immediately, but an access token already issued stays valid until its 15-minute expiry.
+
+Every JWT carries a `kid` header naming the active signing key. The active key is `DATA_DIR/keys/private.pem` / `public.pem` with its id in `DATA_DIR/keys/kid` (the original key id is `account-manager-key`).
+
+The public keys are exposed at `GET /.well-known/jwks.json` (served with `Cache-Control: public, max-age=300`), which lists the active key and any retired keys (`DATA_DIR/keys/retired/<kid>.pem`). Relying parties fetch it at startup or via the `ACCOUNT_MANAGER_PUBLIC_KEY` env var (PEM contents of `data/keys/public.pem`). Resource servers that verify through JWKS should refetch the JWKS after a key rotation (or restart with the new key, or wait out the five-minute cache); tokens signed by the old key verify only while that key is still in the JWKS.
+
+### Global sign-out and key rotation (kill switch)
+
+Rotating the server signing key invalidates every token signed by the old key, and the same command clears every browser session, OAuth refresh token and auth code in the database:
+
+```bash
+# local checkout (uses DATA_DIR / DB_PATH from the environment or .env)
+go run ./cmd/server rotate-keys
+
+# built binary
+./account-manager rotate-keys
+
+# Docker deployment
+docker compose exec account-manager /app/account-manager rotate-keys
+```
+
+By default the old public key is dropped: all existing access tokens stop verifying right away and retired keys are removed. Add `--keep-old` to keep the previous public key in `DATA_DIR/keys/retired/<old-kid>.pem` (published in JWKS and accepted for verification) so old tokens stay valid during an overlap window; run `rotate-keys` without `--keep-old` later (or delete files in `keys/retired/`) to drop them. The old private key is discarded on rotation. The running server reloads the key files when they change, so no restart is needed; clearing sessions and tokens takes effect immediately. Relying parties that cache the JWKS still hold the old public key until their cache expires (at most the five-minute `max-age`), then refetch and see the new key.
 
 ---
 
@@ -161,13 +185,20 @@ The public key is exposed at `GET /.well-known/jwks.json`. Relying parties fetch
 
 | Endpoint | Description |
 |---|---|
-| `GET /authorize` | Authorization endpoint — shows consent form or auto-approves via session cookie |
-| `POST /authorize` | Processes form submission |
+| `GET /authorize` | Authorization endpoint — redirects to the SPA handoff (`/accounts/?return_to=…`) when signed out; renders the consent page when signed in with no remembered grant; auto-issues a code for a remembered grant; `decision=deny` returns `error=access_denied` |
+| `POST /authorize` | Consent submission (`decision=allow\|deny`, `remember=1`) — requires CSRF; `allow` without a session redirects to the SPA handoff with `expired=1` |
+| `GET /api/oauth/client?client_id=…&redirect_uri=…` | Public, rate-limited, validated client details for the SPA handoff plate |
 | `POST /token` | Token endpoint — auth code or refresh token grant |
-| `GET /.well-known/jwks.json` | Public key as JWKS |
+| `GET /api/account/apps` | Signed-in list of the caller's connected apps (grants joined with client name and first redirect URI) |
+| `DELETE /api/account/apps/{clientId}` | Revoke a grant: deletes the grant, the caller's refresh tokens for that client and unconsumed auth codes (idempotent) |
+| `PATCH /api/webauthn/credentials/{id}` | Rename one of the caller's passkeys (`{ "name": "…" }`, trimmed, 1–40 code points) |
+| `GET /logout?post_logout_redirect_uri=…` | Ends the session; redirects straight back for a same-host `/accounts/authorize` URL (consent “Use a different account”), or shows the confirmation page for a registered client origin |
+| `GET /.well-known/jwks.json` | Active and retired public keys as JWKS |
 | `GET /.well-known/oauth-authorization-server` | Discovery document |
 
 Supports PKCE (`code_challenge_method=S256`) and `client_secret_post` at the token endpoint.
+
+Consent grants are stored in `oauth_grants` (`username`, `client_id`, `granted_at`, `last_used_at`, `remember`), one row per user and client written on every Allow. `last_used_at` records the last token issued (code issue or refresh issue/rotate), not the last API call. A remembered grant skips the consent page on later authorizations; an unchecked Remember writes `remember=0` and keeps the row so it still appears in Connected apps. Deleting an account or an admin-deleted user removes their grants too.
 
 ---
 

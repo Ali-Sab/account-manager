@@ -13,6 +13,20 @@ type Limits struct {
 	ClientAuthFailures *middleware.RateLimiter
 	// SecondFactorFailures counts wrong TOTP, recovery and reset codes per account.
 	SecondFactorFailures *middleware.RateLimiter
+	// EmailSends counts verification emails per account (adding or resending).
+	EmailSends *middleware.RateLimiter
+}
+
+// EmailSendMax is the per-account budget for verification emails in one window.
+const EmailSendMax = 3
+
+// reserveEmailSend takes one send slot for username. ok=false means the
+// account must wait for the window to reset.
+func (a *App) reserveEmailSend(username string) (release func(), ok bool) {
+	if a.Limits == nil || a.Limits.EmailSends == nil {
+		return func() {}, true
+	}
+	return a.Limits.EmailSends.Reserve("user:" + username)
 }
 
 func (a *App) reserveClientAuth(r *http.Request) (release func(), ok bool) {

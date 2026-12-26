@@ -28,7 +28,7 @@ function AppInner() {
   const { currentScreen, setScreen } = useAuth();
 
   const params = new URLSearchParams(window.location.search);
-  const target = returnTarget(window.location.search, window.location.hostname);
+  const target = returnTarget(window.location.search, window.location.hostname, window.location.origin);
   const tokenFlow = params.has("invite") || params.has("reset") || params.has("verify-email");
   // The invite, reset and verify-email screens must finish first, so they skip the return redirect.
   useEffect(() => {

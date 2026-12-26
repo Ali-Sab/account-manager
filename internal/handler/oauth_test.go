@@ -67,62 +67,6 @@ func TestOAuthAuthorizationServer(t *testing.T) {
 
 const authorizeWrongTOTPText = "That code didn’t work. Codes change every 30 seconds — try the current one."
 
-func TestAuthorizeGET_NoSession_ShowsConsent(t *testing.T) {
-	app := newTestApp(t)
-	router := buildRouter(app)
-	clientID, _ := seedOAuthClient(t, app)
-
-	// Build PKCE parameters.
-	verifier := "testverifier12345678901234567890123456789012345"
-	h := sha256.Sum256([]byte(verifier))
-	challenge := base64.RawURLEncoding.EncodeToString(h[:])
-
-	path := "/authorize?client_id=" + clientID +
-		"&redirect_uri=" + url.QueryEscape("http://localhost:3000/cb") +
-		"&response_type=code" +
-		"&code_challenge=" + challenge +
-		"&code_challenge_method=S256"
-
-	w := doRequest(t, router, http.MethodGet, path, nil, nil, nil)
-	if w.Code != http.StatusOK {
-		t.Fatalf("want 200 (consent page), got %d", w.Code)
-	}
-	if !strings.Contains(w.Body.String(), "Authorize") {
-		t.Error("expected consent page HTML")
-	}
-}
-
-func TestAuthorizeGET_WithRefreshCookie_Redirects(t *testing.T) {
-	app := newTestApp(t)
-	router := buildRouter(app)
-	clientID, _ := seedOAuthClient(t, app)
-	seedAccount(t, app.DB)
-
-	// Plant a valid refresh token in the DB.
-	rt := "validcookie"
-	db.SaveRefreshToken(app.DB, rt, time.Now().Add(time.Hour).UnixMilli(), "alice") //nolint:errcheck
-
-	verifier := "testverifier12345678901234567890123456789012345"
-	h := sha256.Sum256([]byte(verifier))
-	challenge := base64.RawURLEncoding.EncodeToString(h[:])
-
-	path := "/authorize?client_id=" + clientID +
-		"&redirect_uri=" + url.QueryEscape("http://localhost:3000/cb") +
-		"&response_type=code" +
-		"&code_challenge=" + challenge +
-		"&code_challenge_method=S256"
-
-	w := doRequest(t, router, http.MethodGet, path, nil,
-		[]*http.Cookie{{Name: "refreshToken", Value: rt}}, nil)
-	if w.Code != http.StatusFound {
-		t.Fatalf("want 302, got %d: %s", w.Code, w.Body.String())
-	}
-	location := w.Header().Get("Location")
-	if !strings.Contains(location, "code=") {
-		t.Errorf("expected code in redirect, got %s", location)
-	}
-}
-
 func TestTokenEndpoint_AuthCodeGrant(t *testing.T) {
 	app := newTestApp(t)
 	router := buildRouter(app)
@@ -282,89 +226,6 @@ func buildPKCE() (verifier, challenge string) {
 	return
 }
 
-func TestAuthorizePOST_ValidCredentials(t *testing.T) {
-	app := newTestApp(t)
-	router := buildRouter(app)
-	clientID, _ := seedOAuthClient(t, app)
-	username, password, totpSecret := seedAccount(t, app.DB)
-	verifier, challenge := buildPKCE()
-
-	code, _ := generateTOTP(totpSecret)
-	w := doFormRequest(t, router, http.MethodPost, "/authorize", url.Values{
-		"client_id":             {clientID},
-		"redirect_uri":          {"http://localhost:3000/cb"},
-		"code_challenge":        {challenge},
-		"code_challenge_method": {"S256"},
-		"state":                 {"mystate"},
-		"decision":              {"allow"},
-		"username":              {username},
-		"password":              {password},
-		"totp":                  {code},
-	}, nil, nil)
-	if w.Code != http.StatusFound {
-		t.Fatalf("want 302, got %d: %s", w.Code, w.Body.String())
-	}
-	loc := w.Header().Get("Location")
-	if !strings.Contains(loc, "code=") {
-		t.Errorf("expected code in redirect location, got %s", loc)
-	}
-	if !strings.Contains(loc, "state=mystate") {
-		t.Errorf("expected state in redirect location, got %s", loc)
-	}
-	_ = verifier
-}
-
-func TestAuthorizePOST_WrongPassword(t *testing.T) {
-	app := newTestApp(t)
-	router := buildRouter(app)
-	clientID, _ := seedOAuthClient(t, app)
-	username, _, _ := seedAccount(t, app.DB)
-	_, challenge := buildPKCE()
-
-	w := doFormRequest(t, router, http.MethodPost, "/authorize", url.Values{
-		"client_id":             {clientID},
-		"redirect_uri":          {"http://localhost:3000/cb"},
-		"code_challenge":        {challenge},
-		"code_challenge_method": {"S256"},
-		"decision":              {"allow"},
-		"username":              {username},
-		"password":              {"wrongpass"},
-		"totp":                  {"000000"},
-	}, nil, nil)
-	// Re-renders consent page with error — not a redirect.
-	if w.Code != http.StatusOK {
-		t.Errorf("want 200 (re-render), got %d", w.Code)
-	}
-	if !strings.Contains(w.Body.String(), "Incorrect") {
-		t.Error("expected error message in re-rendered form")
-	}
-}
-
-func TestAuthorizePOST_WrongTOTP(t *testing.T) {
-	app := newTestApp(t)
-	router := buildRouter(app)
-	clientID, _ := seedOAuthClient(t, app)
-	username, password, _ := seedAccount(t, app.DB)
-	_, challenge := buildPKCE()
-
-	w := doFormRequest(t, router, http.MethodPost, "/authorize", url.Values{
-		"client_id":             {clientID},
-		"redirect_uri":          {"http://localhost:3000/cb"},
-		"code_challenge":        {challenge},
-		"code_challenge_method": {"S256"},
-		"decision":              {"allow"},
-		"username":              {username},
-		"password":              {password},
-		"totp":                  {"000000"},
-	}, nil, nil)
-	if w.Code != http.StatusOK {
-		t.Errorf("want 200 (re-render), got %d", w.Code)
-	}
-	if !strings.Contains(w.Body.String(), authorizeWrongTOTPText) {
-		t.Error("expected authenticator code error message in re-rendered form")
-	}
-}
-
 func TestAuthorizePOST_DenyDecision(t *testing.T) {
 	app := newTestApp(t)
 	router := buildRouter(app)
@@ -374,6 +235,7 @@ func TestAuthorizePOST_DenyDecision(t *testing.T) {
 	w := doFormRequest(t, router, http.MethodPost, "/authorize", url.Values{
 		"client_id":             {clientID},
 		"redirect_uri":          {"http://localhost:3000/cb"},
+		"response_type":         {"code"},
 		"code_challenge":        {challenge},
 		"code_challenge_method": {"S256"},
 		"state":                 {"s"},

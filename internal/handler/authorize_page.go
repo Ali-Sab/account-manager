@@ -26,8 +26,10 @@ type authorizePageData struct {
 	CodeChallengeMethod string
 	State               string
 	ErrorMsg            string
-	ErrorField          string
 	Username            string
+	IsAdmin             bool
+	Remember            bool
+	SwitchURL           string
 	CSRFToken           string
 	Host                string
 	HostFull            string
@@ -133,7 +135,7 @@ const authorizePageHTML = `<!DOCTYPE html>
     <section class="plate" aria-label="About this page">
       <p class="eyebrow">Account Manager</p>
       <h1 class="h1">Authorize {{.ClientName}}</h1>
-      <p class="lede">{{.ClientName}} wants to use your homelab account. Sign in to allow it — other apps on this Pi reuse this sign-in while you stay signed in.</p>
+      <p class="lede">{{.ClientName}} wants to use your homelab account. Check what it gets, then choose whether to allow it.</p>
       <div class="dplate">
         <p class="dplate-title"><span class="dot" aria-hidden="true"></span>This request</p>
         <dl>
@@ -144,35 +146,30 @@ const authorizePageHTML = `<!DOCTYPE html>
         </dl>
       </div>
     </section>
-    <section class="card panel" aria-label="Sign in and allow">
-      <h2>Sign in to allow {{.ClientName}}</h2>
-      <p class="sub">Use your username, password and the 6-digit code from your authenticator app.</p>
+    <section class="card panel" aria-label="Allow or deny {{.ClientName}}">
       {{if .ErrorMsg}}<div class="alert alert-danger" id="form-alert" role="alert"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5"/><path d="M12 16.6h.01"/></svg><span>{{.ErrorMsg}}</span></div>{{end}}
-      <form method="POST" action="authorize">
+      <h2>Allow {{.ClientName}}?</h2>
+      <p class="who">Signed in as <strong>{{.Username}}</strong>{{if .IsAdmin}} <span class="badge solid">Admin</span>{{end}}</p>
+      <p class="who-alt"><a class="linkbtn" href="{{.SwitchURL}}">Not you? Use a different account</a></p>
+      <form method="POST" action="authorize" id="consentForm">
         <input type="hidden" name="client_id"             value="{{.ClientID}}">
         <input type="hidden" name="redirect_uri"          value="{{.RedirectURI}}">
+        <input type="hidden" name="response_type"         value="code">
         <input type="hidden" name="code_challenge"        value="{{.CodeChallenge}}">
         <input type="hidden" name="code_challenge_method" value="{{.CodeChallengeMethod}}">
         <input type="hidden" name="state"                 value="{{.State}}">
-        <div class="field">
-          <div class="field-top"><label for="username">Username</label></div>
-          <input class="input" type="text" id="username" name="username" value="{{.Username}}" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required{{if eq .ErrorField "username"}} aria-invalid="true" aria-describedby="form-alert" autofocus{{end}}>
+        <label class="check" for="rememberApp">
+          <input type="checkbox" id="rememberApp" name="remember" value="1"{{if .Remember}} checked{{end}} aria-describedby="remember-hint">
+          <span class="check-box" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 12.5l5 5 10-11"/></svg></span>
+          <span class="check-text"><span class="check-label">Remember this app</span>
+            <span class="hint" id="remember-hint" data-client="{{.ClientName}}">{{if .Remember}}You won’t see this screen again for {{.ClientName}}. You can revoke it in Connected apps.{{else}}You’ll be asked again next time {{.ClientName}} asks for your account.{{end}}</span></span>
+        </label>
+        <div class="consent-actions">
+          <button type="submit" name="decision" value="allow" class="btn btn-primary btn-full">Allow</button>
+          <button type="submit" name="decision" value="deny" class="btn btn-quiet btn-full">Deny</button>
         </div>
-        <div class="field">
-          <div class="field-top"><label for="password">Password</label></div>
-          <div class="pw-wrap">
-            <input class="input" type="password" id="password" name="password" autocomplete="current-password" required{{if eq .ErrorField "password"}} aria-invalid="true" aria-describedby="form-alert" autofocus{{end}}>
-            <button type="button" class="reveal" id="password-show" aria-controls="password" aria-pressed="false" aria-label="Show password">Show</button>
-          </div>
-        </div>
-        <div class="field">
-          <div class="field-top"><label for="totp">Authenticator code</label></div>
-          <input class="input otp" type="text" id="totp" name="totp" inputmode="numeric" maxlength="6" autocomplete="one-time-code" autocapitalize="none" autocorrect="off" spellcheck="false" required{{if eq .ErrorField "totp"}} aria-invalid="true" aria-describedby="form-alert totp-hint" autofocus{{else}} aria-describedby="totp-hint"{{end}}>
-          <div class="hint" id="totp-hint">Codes change every 30 seconds.</div>
-        </div>
+        <p class="fine">Deny returns you to {{.ClientName}} without access. You stay signed in here.</p>
         <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
-        <button type="submit" name="decision" value="allow" class="btn btn-primary btn-full mt-16">Sign in &amp; allow</button>
-        <div class="center mt-8"><button type="submit" name="decision" value="deny" class="btn btn-text">Cancel</button></div>
       </form>
     </section>
   </main>
@@ -258,14 +255,32 @@ const authorizePageHTML = `<!DOCTYPE html>
     document.addEventListener('click', function (e) { if (!host.hidden && !wrap.contains(e.target)) closePanel(false); });
     document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && !host.hidden) closePanel(true); });
   }
-  var show = document.getElementById('password-show');
-  if (show) show.addEventListener('click', function () {
-    var pw = document.getElementById('password'); if (!pw) return;
-    var on = show.getAttribute('aria-pressed') === 'true';
-    pw.type = on ? 'password' : 'text';
-    show.setAttribute('aria-pressed', on ? 'false' : 'true');
-    show.setAttribute('aria-label', on ? 'Show password' : 'Hide password');
-    show.textContent = on ? 'Show' : 'Hide';
+})();
+</script>
+<script>
+(function () {
+  'use strict';
+  var cb = document.getElementById('rememberApp');
+  var hint = document.getElementById('remember-hint');
+  if (cb && hint) cb.addEventListener('change', function () {
+    var n = hint.getAttribute('data-client') || '';
+    hint.textContent = cb.checked
+      ? 'You won’t see this screen again for ' + n + '. You can revoke it in Connected apps.'
+      : 'You’ll be asked again next time ' + n + ' asks for your account.';
+  });
+  var form = document.getElementById('consentForm');
+  if (form) form.addEventListener('submit', function (e) {
+    var d = (e.submitter && e.submitter.value) || 'allow';
+    var allow = form.querySelector('[name=decision][value=allow]');
+    var deny = form.querySelector('[name=decision][value=deny]');
+    if (allow && d === 'allow') { allow.textContent = 'Allowing…'; allow.setAttribute('aria-busy', 'true'); }
+    if (deny && d !== 'allow') { deny.textContent = 'Denying…'; deny.setAttribute('aria-busy', 'true'); }
+    // Disable after the submit event so the pressed button's name/value is still
+    // included in the submitted form data.
+    setTimeout(function () {
+      if (allow) allow.disabled = true;
+      if (deny) deny.disabled = true;
+    }, 0);
   });
 })();
 </script>

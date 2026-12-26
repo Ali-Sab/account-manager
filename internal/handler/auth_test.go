@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -15,7 +14,6 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/pquerna/otp/totp"
 )
-
 
 func TestLogin_HappyPath(t *testing.T) {
 	app := newTestApp(t)
@@ -29,7 +27,9 @@ func TestLogin_HappyPath(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("login: want 200, got %d: %s", w.Code, w.Body.String())
 	}
-	var loginResp struct{ MFAToken string `json:"mfaToken"` }
+	var loginResp struct {
+		MFAToken string `json:"mfaToken"`
+	}
 	decodeJSON(t, w.Body, &loginResp)
 	if loginResp.MFAToken == "" {
 		t.Fatal("expected mfaToken in login response")
@@ -132,7 +132,9 @@ func TestRecovery_ValidCode(t *testing.T) {
 	w := doRequest(t, router, http.MethodPost, "/api/auth/login",
 		jsonBody(t, map[string]string{"username": username, "password": password}),
 		nil, nil)
-	var loginResp struct{ MFAToken string `json:"mfaToken"` }
+	var loginResp struct {
+		MFAToken string `json:"mfaToken"`
+	}
 	decodeJSON(t, w.Body, &loginResp)
 
 	// Regenerate recovery codes so we have plaintexts.
@@ -142,7 +144,9 @@ func TestRecovery_ValidCode(t *testing.T) {
 	if rw.Code != http.StatusOK {
 		t.Fatalf("regenerate: want 200, got %d: %s", rw.Code, rw.Body.String())
 	}
-	var regen struct{ RecoveryCodes []string `json:"recoveryCodes"` }
+	var regen struct {
+		RecoveryCodes []string `json:"recoveryCodes"`
+	}
 	decodeJSON(t, rw.Body, &regen)
 	if len(regen.RecoveryCodes) == 0 {
 		t.Fatal("no recovery codes returned")
@@ -170,7 +174,9 @@ func TestRecovery_ReplayFails(t *testing.T) {
 	accessToken := seedAccessToken(t, app, username)
 	rw := doRequest(t, router, http.MethodPost, "/api/auth/recovery-codes/regenerate",
 		nil, nil, map[string]string{"Authorization": "Bearer " + accessToken})
-	var regen struct{ RecoveryCodes []string `json:"recoveryCodes"` }
+	var regen struct {
+		RecoveryCodes []string `json:"recoveryCodes"`
+	}
 	decodeJSON(t, rw.Body, &regen)
 
 	mfaToken, _ := auth.SignMFAToken(app.privateKey(), app.Cfg.JWTIssuer, username)
@@ -208,7 +214,9 @@ func TestRefresh_ValidCookie(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("refresh: want 200, got %d: %s", w.Code, w.Body.String())
 	}
-	var resp struct{ AccessToken string `json:"accessToken"` }
+	var resp struct {
+		AccessToken string `json:"accessToken"`
+	}
 	decodeJSON(t, w.Body, &resp)
 	if resp.AccessToken == "" {
 		t.Error("expected accessToken in refresh response")
@@ -290,7 +298,9 @@ func TestRecoveryCodeCount(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("want 200, got %d", w.Code)
 	}
-	var resp struct{ Remaining int `json:"remaining"` }
+	var resp struct {
+		Remaining int `json:"remaining"`
+	}
 	decodeJSON(t, w.Body, &resp)
 	if resp.Remaining != 8 {
 		t.Errorf("expected 8 recovery codes, got %d", resp.Remaining)
@@ -306,7 +316,9 @@ func TestRecoveryCodeCount_DecreasesAfterUse(t *testing.T) {
 	// Regenerate so we have plaintext codes.
 	rw := doRequest(t, router, http.MethodPost, "/api/auth/recovery-codes/regenerate",
 		nil, nil, map[string]string{"Authorization": "Bearer " + accessToken})
-	var regen struct{ RecoveryCodes []string `json:"recoveryCodes"` }
+	var regen struct {
+		RecoveryCodes []string `json:"recoveryCodes"`
+	}
 	decodeJSON(t, rw.Body, &regen)
 
 	// Use one code.
@@ -318,7 +330,9 @@ func TestRecoveryCodeCount_DecreasesAfterUse(t *testing.T) {
 	// Count should now be 7.
 	w := doRequest(t, router, http.MethodGet, "/api/auth/recovery-codes/count",
 		nil, nil, map[string]string{"Authorization": "Bearer " + accessToken})
-	var resp struct{ Remaining int `json:"remaining"` }
+	var resp struct {
+		Remaining int `json:"remaining"`
+	}
 	decodeJSON(t, w.Body, &resp)
 	if resp.Remaining != 7 {
 		t.Errorf("expected 7 after consuming one, got %d", resp.Remaining)
@@ -404,7 +418,9 @@ func TestUpdateEmail_HappyPath(t *testing.T) {
 	// Step 4: confirm email is now set via /me.
 	me := doRequest(t, router, http.MethodGet, "/api/auth/me",
 		nil, nil, map[string]string{"Authorization": "Bearer " + accessToken})
-	var meResp struct{ Email string `json:"email"` }
+	var meResp struct {
+		Email string `json:"email"`
+	}
 	decodeJSON(t, me.Body, &meResp)
 	if meResp.Email != "alice@example.com" {
 		t.Errorf("expected email alice@example.com, got %q", meResp.Email)
@@ -496,7 +512,9 @@ func TestChangePassword_ReturnsNewRecoveryCodes(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("want 200, got %d: %s", w.Code, w.Body.String())
 	}
-	var resp struct{ RecoveryCodes []string `json:"recoveryCodes"` }
+	var resp struct {
+		RecoveryCodes []string `json:"recoveryCodes"`
+	}
 	decodeJSON(t, w.Body, &resp)
 	if len(resp.RecoveryCodes) != 8 {
 		t.Errorf("expected 8 recovery codes, got %d", len(resp.RecoveryCodes))
@@ -758,41 +776,6 @@ func TestMFA_NoSecretRejectsCode(t *testing.T) {
 		t.Error("rejected request must not return an access token")
 	}
 	assertNoRefreshCookie(t, w)
-}
-
-func TestAuthorizePOST_NoSecretRejectsCode(t *testing.T) {
-	app := newTestApp(t)
-	router := buildRouter(app)
-	clientID, _ := seedOAuthClient(t, app)
-	username, password, _ := seedNoTOTPAccount(t, app.DB)
-	_, challenge := buildPKCE()
-
-	w := doFormRequest(t, router, http.MethodPost, "/authorize", url.Values{
-		"client_id":             {clientID},
-		"redirect_uri":          {"http://localhost:3000/cb"},
-		"code_challenge":        {challenge},
-		"code_challenge_method": {"S256"},
-		"decision":              {"allow"},
-		"username":              {username},
-		"password":              {password},
-		"totp":                  {emptySecretCode(t)},
-	}, nil, nil)
-	if w.Code != http.StatusOK {
-		t.Errorf("want 200 (re-render), got %d", w.Code)
-	}
-	if !strings.Contains(w.Body.String(), authorizeWrongTOTPText) {
-		t.Error("expected authenticator code error message in re-rendered form")
-	}
-	if loc := w.Header().Get("Location"); loc != "" {
-		t.Errorf("want no Location header, got %q", loc)
-	}
-	var codes int
-	if err := app.DB.QueryRow("SELECT COUNT(*) FROM oauth_auth_codes").Scan(&codes); err != nil {
-		t.Fatalf("count auth codes: %v", err)
-	}
-	if codes != 0 {
-		t.Errorf("want no saved auth code, got %d", codes)
-	}
 }
 
 func TestResetPassword_NoSecretRejectsCode(t *testing.T) {

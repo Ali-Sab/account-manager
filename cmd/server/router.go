@@ -38,10 +38,11 @@ func newRouter(app *handler.App, cfg *config.Config) http.Handler {
 	app.Limits = &handler.Limits{
 		ClientAuthFailures:   middleware.NewRateLimiter(cfg.RateLimitMax, middleware.LimitWindow),
 		SecondFactorFailures: middleware.NewRateLimiter(secondFactorMax(cfg.RateLimitMax), middleware.LimitWindow),
+		EmailSends:           middleware.NewRateLimiter(handler.EmailSendMax, middleware.LimitWindow),
 	}
 
 	// ─── Middleware factories ─────────────────────────────────────────────────
-	requireAuth := middleware.RequireAuth(app.Keys.Public, cfg.JWTIssuer)
+	requireAuth := middleware.RequireAuthFunc(app.VerificationKeys, cfg.JWTIssuer)
 	csrfProtect := middleware.DoubleCsrfProtection(cfg.CsrfSecret)
 
 	// ─── Router ───────────────────────────────────────────────────────────────
@@ -90,6 +91,12 @@ func newRouter(app *handler.App, cfg *config.Config) http.Handler {
 		r.With(setupLimiter.Middleware).Get("/invite/secret", app.InviteSecret)
 		r.With(setupLimiter.Middleware).Post("/invite/accept", app.AcceptInvite)
 
+		r.With(signInLimiter.Middleware).Get("/oauth/client", app.OAuthClientInfo)
+
+		// Account connected apps
+		r.With(requireAuth).Get("/account/apps", app.AccountAppsList)
+		r.With(requireAuth, csrfProtect).Delete("/account/apps/{clientId}", app.AccountAppsRevoke)
+
 		// Auth
 		r.Get("/auth/csrf", app.CSRF)
 		r.With(signInLimiter.Middleware).Post("/auth/login", app.Login)
@@ -118,6 +125,7 @@ func newRouter(app *handler.App, cfg *config.Config) http.Handler {
 		r.With(signInLimiter.Middleware).Post("/webauthn/login/finish", app.WebAuthnLoginFinish)
 		r.With(requireAuth).Get("/webauthn/credentials", app.WebAuthnCredentials)
 		r.With(requireAuth).Delete("/webauthn/credentials/{id}", app.WebAuthnDeleteCredential)
+		r.With(requireAuth, csrfProtect).Patch("/webauthn/credentials/{id}", app.WebAuthnRenameCredential)
 
 		// Admin (requireAuth + AdminOnly)
 		r.Route("/admin", func(r chi.Router) {

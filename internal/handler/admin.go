@@ -77,6 +77,9 @@ func (a *App) AdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 	if err := db.DeleteOAuthAuthCodesByUser(a.DB, target); err != nil {
 		log.Printf("warn: second-pass oauth auth code delete for %s: %v", target, err)
 	}
+	if err := db.DeleteOAuthGrantsByUser(a.DB, target); err != nil {
+		log.Printf("warn: oauth grant delete for %s: %v", target, err)
+	}
 	_ = db.DeletePasswordResetTokensByUser(a.DB, target)
 	_ = db.DeleteEmailVerificationsByUser(a.DB, target)
 	jsonOK(w, map[string]bool{"ok": true})

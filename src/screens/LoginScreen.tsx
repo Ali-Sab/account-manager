@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, fetchCsrfToken } from "../api";
 import { useAuth } from "../context/AuthContext";
-import { returnTarget } from "../returnTo";
+import { authorizeTargetFromSearch, returnTarget } from "../returnTo";
 import { AuthShell, DestinationPlate, Doorplate } from "../components/AuthShell";
 import { Field } from "../components/Field";
 import { Alert, LoadBar, Spinner, StepRow } from "../components/ui";
@@ -10,6 +10,7 @@ import { isTransportMessage, mapLoginError, mapRecoveryError, mapTotpError } fro
 
 type Step = "step1" | "totp" | "recovery" | "forgot" | "forgot-sent";
 type Busy = "" | "passkey" | "password" | "totp" | "recovery" | "forgot";
+type ClientLookup = "pending" | "known" | "unknown" | "invalid";
 
 function b64url(buf: ArrayBuffer) {
   return btoa(String.fromCharCode(...new Uint8Array(buf)))
@@ -20,10 +21,27 @@ function fromB64url(s: string): Uint8Array {
   return Uint8Array.from(atob(b), c => c.charCodeAt(0));
 }
 
+function isAuthorizePath(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    return u.pathname === "/accounts/authorize";
+  } catch {
+    return false;
+  }
+}
+
 export function LoginScreen() {
   const { loginHasPasskeys, login } = useAuth();
-  const target = returnTarget(window.location.search, window.location.hostname);
-  const initialParams = new URLSearchParams(window.location.search);
+  const search = window.location.search;
+  const hostname = window.location.hostname;
+  const origin = window.location.origin;
+  const target = returnTarget(search, hostname, origin);
+  const authorize = authorizeTargetFromSearch(search, hostname, origin);
+  const rawReturn = new URLSearchParams(search).get("return_to");
+  const handoffInvalid = !!rawReturn && isAuthorizePath(rawReturn) && !authorize;
+  const handoff = !!authorize || handoffInvalid;
+  const initialParams = new URLSearchParams(search);
+  const expired = handoff && initialParams.get("expired") === "1";
 
   const [step, setStep] = useState<Step>(initialParams.get("forgot") === "1" ? "forgot" : "step1");
   const [username, setUsername] = useState("");
@@ -35,9 +53,12 @@ export function LoginScreen() {
   const [sentEmail, setSentEmail] = useState("");
   const [error, setError] = useState("");
   const [errorField, setErrorField] = useState<string | null>(null);
-  const [notice, setNotice] = useState("");
+  const [notice, setNotice] = useState(expired ? "Your sign-in ended. Sign in again to continue." : "");
   const [busy, setBusy] = useState<Busy>("");
   const [returning, setReturning] = useState(false);
+
+  const [lookup, setLookup] = useState<ClientLookup>(handoffInvalid ? "invalid" : handoff ? "pending" : "unknown");
+  const [client, setClient] = useState<{ name: string; redirectUri: string } | null>(null);
 
   const usernameRef = useRef<HTMLInputElement>(null);
   const passwordRef = useRef<HTMLInputElement>(null);
@@ -45,12 +66,80 @@ export function LoginScreen() {
   const recoveryRef = useRef<HTMLInputElement>(null);
   const forgotEmailRef = useRef<HTMLInputElement>(null);
   const returnTimer = useRef<number | null>(null);
+  const conditionalAbort = useRef<AbortController | null>(null);
   const busyRef = useRef<Busy>("");
   busyRef.current = busy;
 
   useEffect(() => () => {
     if (returnTimer.current) window.clearTimeout(returnTimer.current);
+    conditionalAbort.current?.abort();
   }, []);
+
+  function abortConditional() {
+    conditionalAbort.current?.abort();
+    conditionalAbort.current = null;
+  }
+
+  // Conditional passkey autofill (B.5): hint passkeys from the Username field.
+  useEffect(() => {
+    if (!loginHasPasskeys || step !== "step1" || returning || handoffInvalid || (handoff && lookup === "invalid")) return;
+    const pkc = (window as unknown as { PublicKeyCredential?: { isConditionalMediationAvailable?: () => Promise<boolean> } }).PublicKeyCredential;
+    if (!pkc?.isConditionalMediationAvailable) return;
+    let cancelled = false;
+    const controller = new AbortController();
+    conditionalAbort.current = controller;
+    void (async () => {
+      try {
+        if (!(await pkc.isConditionalMediationAvailable!())) return;
+        const opts = await api("POST", "/api/webauthn/login/start", {}, false);
+        if (cancelled || opts.error) return;
+        const pk = (opts as unknown as { publicKey: Record<string, unknown> }).publicKey;
+        const publicKey = {
+          ...(pk as object),
+          challenge: fromB64url(pk.challenge as string),
+          allowCredentials: ((pk.allowCredentials as { id: string; type: string }[]) || []).map(c => ({
+            type: c.type as PublicKeyCredentialType,
+            id: fromB64url(c.id),
+          })),
+        } as unknown as PublicKeyCredentialRequestOptions;
+        const assertion = await navigator.credentials.get({
+          publicKey,
+          mediation: "conditional",
+          signal: controller.signal,
+        } as unknown as CredentialRequestOptions) as PublicKeyCredential | null;
+        if (!assertion || cancelled) return;
+        await finishPasskeyAssertion(assertion);
+      } catch {
+        // Aborted or unavailable — the explicit passkey button stays the path.
+      }
+    })();
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [loginHasPasskeys, step, returning, handoffInvalid, handoff, lookup]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!authorize) return;
+    let cancelled = false;
+    const url = `/api/oauth/client?client_id=${encodeURIComponent(authorize.clientId)}&redirect_uri=${encodeURIComponent(authorize.redirectUri)}`;
+    void (async () => {
+      const data = await api("GET", url, undefined, false);
+      if (cancelled) return;
+      if (typeof data.name === "string" && typeof data.redirectUri === "string") {
+        setClient({ name: data.name, redirectUri: data.redirectUri });
+        setLookup("known");
+      } else {
+        const raw = typeof data.error === "string" ? data.error : "";
+        if (raw === "invalid_request" || raw === "invalid_redirect_uri" || raw === "unknown_client") {
+          setLookup("invalid");
+        } else {
+          setLookup("unknown");
+        }
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [authorize?.clientId, authorize?.redirectUri]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (step === "totp") totpRef.current?.focus();
@@ -82,13 +171,37 @@ export function LoginScreen() {
     if (target) {
       setBusy("");
       setReturning(true);
-      returnTimer.current = window.setTimeout(() => login(accessToken, csrfToken), 600);
+      const delay = handoff ? 1500 : 600;
+      returnTimer.current = window.setTimeout(() => login(accessToken, csrfToken), delay);
       return;
     }
     login(accessToken, csrfToken);
   }
 
+  async function finishPasskeyAssertion(assertion: PublicKeyCredential) {
+    const resp = assertion.response as AuthenticatorAssertionResponse;
+    const encoded = {
+      id: assertion.id,
+      rawId: b64url(assertion.rawId),
+      type: assertion.type,
+      response: {
+        clientDataJSON: b64url(resp.clientDataJSON),
+        authenticatorData: b64url(resp.authenticatorData),
+        signature: b64url(resp.signature),
+        userHandle: resp.userHandle ? b64url(resp.userHandle) : undefined,
+      },
+    };
+    const result = await api("POST", "/api/webauthn/login/finish", encoded, false);
+    if (result.error) {
+      throw new Error("passkey finish failed");
+    }
+    await fetchCsrfToken();
+    clearMessages();
+    completeLogin(result.accessToken as string);
+  }
+
   async function loginWithPasskey() {
+    abortConditional();
     clearMessages();
     setBusy("passkey");
     try {
@@ -110,26 +223,7 @@ export function LoginScreen() {
       } as unknown as PublicKeyCredentialRequestOptions;
 
       const assertion = await navigator.credentials.get({ publicKey }) as PublicKeyCredential;
-      const resp = assertion.response as AuthenticatorAssertionResponse;
-      const encoded = {
-        id: assertion.id,
-        rawId: b64url(assertion.rawId),
-        type: assertion.type,
-        response: {
-          clientDataJSON: b64url(resp.clientDataJSON),
-          authenticatorData: b64url(resp.authenticatorData),
-          signature: b64url(resp.signature),
-          userHandle: resp.userHandle ? b64url(resp.userHandle) : undefined,
-        },
-      };
-
-      const result = await api("POST", "/api/webauthn/login/finish", encoded, false);
-      if (result.error) {
-        fail("Passkey sign-in failed. Try again, or use your password below.");
-        return;
-      }
-      await fetchCsrfToken();
-      completeLogin(result.accessToken as string);
+      await finishPasskeyAssertion(assertion);
     } catch (e: unknown) {
       const err = e as { name?: string };
       if (err.name === "NotAllowedError") {
@@ -238,28 +332,123 @@ export function LoginScreen() {
     }
   }
 
-  const plate = target ? (
-    <Doorplate
-      title="Sign in to continue"
-      lede="After you sign in, this browser goes back to the app that sent you here."
-    >
-      <DestinationPlate title="Returns to" rows={[{ label: "Address", value: target, mono: true }]} />
-    </Doorplate>
-  ) : (
-    <Doorplate title="Sign in" lede="One account for every app on this Pi." />
-  );
+  function cancelHandoff() {
+    if (!authorize) return;
+    const u = new URL(authorize.url);
+    u.searchParams.set("decision", "deny");
+    window.location.href = u.toString();
+  }
+
+  const unknownOriginPath = `${origin}/accounts/authorize`;
+
+  let plate: React.ReactNode;
+  if (handoffInvalid || (handoff && lookup === "invalid")) {
+    plate = (
+      <Doorplate
+        title="This request doesn’t work"
+        lede="The app that sent you here isn’t registered on this Pi, or its return address doesn’t match. Nothing was shared."
+      />
+    );
+  } else if (handoff) {
+    const knownClient = lookup === "known" ? client : null;
+    const pendingClient = lookup === "pending";
+    plate = (
+      <Doorplate
+        title="Sign in to continue"
+        lede={knownClient
+          ? `${knownClient.name} wants to use your homelab account. Sign in to continue — other apps on this Pi reuse this sign-in while you stay signed in.`
+          : "An app on this Pi wants to use your homelab account. Sign in to continue — other apps on this Pi reuse this sign-in while you stay signed in."}
+      >
+        <DestinationPlate
+          title="This request"
+          busy={pendingClient}
+          rows={knownClient
+            ? [
+                { label: "Client", value: knownClient.name, client: true },
+                { label: "Returns to", value: knownClient.redirectUri, mono: true },
+                { label: "Shares", value: "Your username and whether you’re an admin" },
+                { label: "Never sees", value: "Your password, email or passkeys", quiet: true },
+              ]
+            : pendingClient
+            ? [
+                { label: "Client", value: "Loading app details…", quiet: true },
+                { label: "Returns to", value: <span className="skel dplate-skel" aria-hidden="true" />, mono: true },
+                { label: "Shares", value: "Your username and whether you’re an admin" },
+                { label: "Never sees", value: "Your password, email or passkeys", quiet: true },
+              ]
+            : [
+                { label: "Client", value: "App details didn’t load", quiet: true },
+                { label: "Returns to", value: unknownOriginPath, mono: true },
+                { label: "Shares", value: "Your username and whether you’re an admin" },
+                { label: "Never sees", value: "Your password, email or passkeys", quiet: true },
+              ]}
+          foot={knownClient || pendingClient ? undefined : "You can still sign in. The next page shows the app’s details before you allow it."}
+        />
+      </Doorplate>
+    );
+  } else if (target) {
+    plate = (
+      <Doorplate
+        title="Sign in to continue"
+        lede="After you sign in, this browser goes back to the app that sent you here."
+      >
+        <DestinationPlate title="Returns to" rows={[{ label: "Address", value: target, mono: true }]} />
+      </Doorplate>
+    );
+  } else {
+    plate = <Doorplate title="Sign in" lede="One account for every app on this Pi." />;
+  }
 
   let card: React.ReactNode;
 
-  if (returning) {
+  if (handoffInvalid || (handoff && lookup === "invalid")) {
     card = (
-      <div role="status">
-        <h2>Signing you in</h2>
-        <p className="sub">You’re signed in. Taking you back to the app that sent you here…</p>
-        <p className="fine"><span className="mono">{target}</span></p>
-        <div className="mt-16"><LoadBar /></div>
-      </div>
+      <>
+        <Alert kind="danger" id="form-alert">This app request isn’t valid.</Alert>
+        <p className="sub">Nothing was shared. You can still sign in to manage your account.</p>
+        <button
+          type="button"
+          className="btn btn-primary btn-full"
+          onClick={() => { window.location.href = import.meta.env.BASE_URL; }}
+        >
+          Go to sign in
+        </button>
+      </>
     );
+  } else if (returning) {
+    const knownClient = lookup === "known" ? client : null;
+    if (handoff) {
+      if (knownClient && authorize) {
+        card = (
+          <div role="status">
+            <h2>Returning to {knownClient.name}</h2>
+            <p className="sub">You’re signed in. Taking you back to <strong>{knownClient.name}</strong>…</p>
+            <div className="mt-16"><LoadBar /></div>
+            <p className="fine">
+              If nothing happens, <a className="link" href={authorize.url}>continue to {knownClient.name}</a>.
+            </p>
+          </div>
+        );
+      } else {
+        card = (
+          <div role="status">
+            <h2>Signing you in</h2>
+            <p className="sub">You’re signed in. Taking you back to the app that sent you here…</p>
+            <p className="fine"><span className="mono">{unknownOriginPath}</span></p>
+            <div className="mt-16"><LoadBar /></div>
+          </div>
+        );
+      }
+    } else {
+      card = (
+        <div role="status">
+          <h2>Signing you in</h2>
+          <p className="sub">You’re signed in. Taking you back to the app that sent you here…</p>
+          <p className="fine"><span className="mono">{target}</span></p>
+          <div className="mt-16"><LoadBar /></div>
+        </div>
+      );
+    }
   } else if (step === "forgot-sent") {
     card = (
       <>
@@ -359,10 +548,11 @@ export function LoginScreen() {
     const hasPk = loginHasPasskeys;
     const pkBusy = busy === "passkey";
     const pwBusy = busy === "password";
+    const canCancel = handoff && lookup === "known" && !!authorize;
     card = (
       <>
-        {error && <Alert kind="danger" id="form-alert">{error}</Alert>}
         {notice && <Alert kind="notice">{notice}</Alert>}
+        {error && <Alert kind="danger" id="form-alert">{error}</Alert>}
         {hasPk && (
           <>
             <button
@@ -380,14 +570,14 @@ export function LoginScreen() {
         )}
         <form onSubmit={e => { e.preventDefault(); void submitStep1(); }} noValidate>
           <Field
-            id="username" label="Username" value={username} onChange={setUsername}
-            autoComplete="username" autoCapitalize="none" autoCorrect="off"
+            id="username" label="Username" value={username} onChange={(v) => { abortConditional(); setUsername(v); }}
+            autoComplete={hasPk ? "username webauthn" : "username"} autoCapitalize="none" autoCorrect="off"
             spellCheck={false} enterKeyHint="next"
             invalid={errorField === "username"} inputRef={usernameRef}
           />
           <Field
             id="password" label="Password" type="password" reveal value={password}
-            onChange={setPassword} autoComplete="current-password" enterKeyHint="go"
+            onChange={(v) => { abortConditional(); setPassword(v); }} autoComplete="current-password" enterKeyHint="go"
             invalid={errorField === "password"} inputRef={passwordRef}
             aside={
               <button type="button" className="linkbtn" onClick={goForgot}>Forgot password?</button>
@@ -402,6 +592,11 @@ export function LoginScreen() {
             {pwBusy ? "Signing in…" : (hasPk ? "Sign in with password" : "Sign in")}
           </button>
         </form>
+        {canCancel && (
+          <div className="center mt-8">
+            <button type="button" className="btn btn-text" onClick={cancelHandoff}>Cancel</button>
+          </div>
+        )}
       </>
     );
   }

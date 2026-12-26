@@ -80,9 +80,9 @@ export interface PlateRow {
   quiet?: boolean;
 }
 
-export function DestinationPlate({ title, rows }: { title: string; rows: PlateRow[] }) {
+export function DestinationPlate({ title, rows, foot, busy }: { title: string; rows: PlateRow[]; foot?: ReactNode; busy?: boolean }) {
   return (
-    <div className="dplate">
+    <div className="dplate" aria-busy={busy ? "true" : undefined}>
       <p className="dplate-title"><span className="dot" aria-hidden="true" />{title}</p>
       <dl>
         {rows.map(r => (
@@ -94,6 +94,7 @@ export function DestinationPlate({ title, rows }: { title: string; rows: PlateRo
           </Fragment>
         ))}
       </dl>
+      {foot && <p className="dplate-foot">{foot}</p>}
     </div>
   );
 }

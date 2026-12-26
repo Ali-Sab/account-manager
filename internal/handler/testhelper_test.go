@@ -59,6 +59,9 @@ func buildRouter(app *App) http.Handler {
 	csrfProtect := mwCSRFProtect(app)
 	authLimiter := noopMiddleware
 
+	r.With(authLimiter).Get("/api/oauth/client", app.OAuthClientInfo)
+	r.With(requireAuth).Get("/api/account/apps", app.AccountAppsList)
+	r.With(requireAuth, csrfProtect).Delete("/api/account/apps/{clientId}", app.AccountAppsRevoke)
 	r.Get("/api/auth/csrf", app.CSRF)
 	r.With(authLimiter).Post("/api/auth/login", app.Login)
 	r.With(authLimiter).Post("/api/auth/mfa", app.MFA)
@@ -76,6 +79,12 @@ func buildRouter(app *App) http.Handler {
 	r.Post("/api/auth/forgot-password", app.ForgotPassword)
 	r.Post("/api/auth/reset-password", app.ResetPassword)
 
+	r.With(requireAuth).Get("/api/webauthn/credentials", app.WebAuthnCredentials)
+	r.With(requireAuth).Delete("/api/webauthn/credentials/{id}", app.WebAuthnDeleteCredential)
+	r.With(requireAuth, csrfProtect).Patch("/api/webauthn/credentials/{id}", app.WebAuthnRenameCredential)
+	r.With(requireAuth).Post("/api/webauthn/add-device/start", app.WebAuthnAddDeviceStart)
+	r.With(requireAuth).Post("/api/webauthn/add-device/finish", app.WebAuthnAddDeviceFinish)
+
 	r.Get("/api/setup/status", app.SetupStatus)
 	r.Post("/api/setup/secret", app.SetupSecret)
 	r.Get("/api/setup/secret", app.SetupSecret)
@@ -92,6 +101,7 @@ func buildRouter(app *App) http.Handler {
 		r.Post("/invite", app.AdminCreateInvite)
 	})
 
+	r.Get("/logout", app.LogoutGET)
 	r.With(DiscoveryCORS).Get("/.well-known/jwks.json", app.JWKS)
 	r.With(DiscoveryCORS).Get("/.well-known/oauth-authorization-server", app.OAuthAuthorizationServer)
 	r.With(DiscoveryCORS).Get("/.well-known/oauth-authorization-server/*", app.OAuthAuthorizationServer)

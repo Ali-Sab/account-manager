@@ -24,12 +24,13 @@ interface FieldProps {
   autoFocus?: boolean;
   inputRef?: RefObject<HTMLInputElement | null>;
   alertId?: string;
+  onKeyDown?: (e: React.KeyboardEvent<HTMLInputElement>) => void;
 }
 
 export function Field({
   id, label, opt, value, onChange, type = "text", reveal, mono, otp, hint, aside, invalid,
   autoComplete, autoCapitalize, autoCorrect, spellCheck, inputMode, maxLength, placeholder,
-  enterKeyHint, autoFocus, inputRef, alertId = "form-alert",
+  enterKeyHint, autoFocus, inputRef, alertId = "form-alert", onKeyDown,
 }: FieldProps) {
   const [show, setShow] = useState(false);
   const hintId = id + "-hint";
@@ -56,6 +57,7 @@ export function Field({
       placeholder={placeholder}
       enterKeyHint={enterKeyHint}
       autoFocus={autoFocus}
+      onKeyDown={onKeyDown}
       aria-invalid={invalid ? "true" : undefined}
       aria-describedby={describedBy.length ? describedBy.join(" ") : undefined}
     />

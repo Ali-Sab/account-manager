@@ -41,7 +41,8 @@ func (a *App) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	mfaToken, err := auth.SignMFAToken(a.privateKey(), a.Cfg.JWTIssuer, user.Username)
+	priv, kid := a.signingKey()
+	mfaToken, err := auth.SignMFAToken(priv, a.Cfg.JWTIssuer, user.Username, kid)
 	if err != nil {
 		jsonErr(w, http.StatusInternalServerError, "Login failed")
 		return
@@ -60,7 +61,7 @@ func (a *App) MFA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	claims, err := auth.VerifyMFAToken(a.publicKey(), a.Cfg.JWTIssuer, body.MFAToken)
+	claims, err := auth.VerifyMFATokenAny(a.VerificationKeys(), a.Cfg.JWTIssuer, body.MFAToken)
 	if err != nil || claims == nil {
 		jsonErr(w, http.StatusUnauthorized, "Invalid token")
 		return
@@ -101,7 +102,7 @@ func (a *App) Recovery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	claims, err := auth.VerifyMFAToken(a.publicKey(), a.Cfg.JWTIssuer, body.MFAToken)
+	claims, err := auth.VerifyMFATokenAny(a.VerificationKeys(), a.Cfg.JWTIssuer, body.MFAToken)
 	if err != nil {
 		jsonErr(w, http.StatusUnauthorized, "Invalid token")
 		return
@@ -195,7 +196,8 @@ func (a *App) Refresh(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusUnauthorized, "Invalid or expired refresh token")
 		return
 	}
-	accessToken, err := auth.SignToken(a.privateKey(), a.Cfg.JWTIssuer, username, "account-manager", time.Hour)
+	priv, kid := a.signingKey()
+	accessToken, err := auth.SignToken(priv, a.Cfg.JWTIssuer, username, "account-manager", accessTokenTTL, kid)
 	if err != nil {
 		jsonErr(w, http.StatusInternalServerError, "Refresh failed")
 		return
@@ -295,7 +297,8 @@ func (a *App) fireBackchannelLogout(username, reason string, uris []string) {
 	if len(uris) == 0 {
 		return
 	}
-	token, err := auth.SignLogoutToken(a.privateKey(), a.Cfg.JWTIssuer, username, reason)
+	priv, kid := a.signingKey()
+	token, err := auth.SignLogoutToken(priv, a.Cfg.JWTIssuer, username, reason, kid)
 	if err != nil {
 		log.Printf("backchannel logout: sign token: %v", err)
 		return
@@ -350,11 +353,49 @@ func (a *App) logoutUser(w http.ResponseWriter, r *http.Request) string {
 	return username
 }
 
+// validAuthorizeLogoutTarget reports whether raw is the same-host authorize URL
+// allowed as a post_logout_redirect_uri (mirrors src/returnTo.ts).
+func validAuthorizeLogoutTarget(raw, issuer string) bool {
+	if raw == "" || len(raw) > 2048 {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil {
+		return false
+	}
+	iss, err := url.Parse(issuer)
+	if err != nil || iss.Scheme == "" || iss.Host == "" {
+		return false
+	}
+	if u.Hostname() != iss.Hostname() {
+		return false
+	}
+	sameOrigin := u.Scheme == iss.Scheme && u.Host == iss.Host
+	if u.Scheme != "https" && !sameOrigin {
+		return false
+	}
+	if u.Port() != "" && !sameOrigin {
+		return false
+	}
+	if u.Path != "/accounts/authorize" {
+		return false
+	}
+	q := u.Query()
+	return q.Get("client_id") != "" && q.Get("redirect_uri") != ""
+}
+
 // GET /logout — clears the upstream session and shows a confirmation page.
-// post_logout_redirect_uri, if provided, must share an origin with a registered OAuth client redirect URI.
+// post_logout_redirect_uri, if provided, must share an origin with a registered
+// OAuth client redirect URI, or be a same-host /accounts/authorize URL (the
+// consent "Use a different account" switch), which redirects straight there.
 func (a *App) LogoutGET(w http.ResponseWriter, r *http.Request) {
 	redirectURI := r.URL.Query().Get("post_logout_redirect_uri")
 	if redirectURI != "" {
+		if validAuthorizeLogoutTarget(redirectURI, a.Cfg.JWTIssuer) {
+			a.logoutUser(w, r)
+			http.Redirect(w, r, redirectURI, http.StatusFound)
+			return
+		}
 		target := uriOrigin(redirectURI)
 		if target == "" {
 			http.Error(w, "invalid post_logout_redirect_uri", http.StatusBadRequest)
@@ -438,6 +479,9 @@ func (a *App) DeleteAccount(w http.ResponseWriter, r *http.Request) {
 	if err := db.DeleteOAuthAuthCodesByUser(a.DB, username); err != nil {
 		log.Printf("warn: second-pass oauth auth code delete for %s: %v", username, err)
 	}
+	if err := db.DeleteOAuthGrantsByUser(a.DB, username); err != nil {
+		log.Printf("warn: oauth grant delete for %s: %v", username, err)
+	}
 	_ = db.DeletePasswordResetTokensByUser(a.DB, username)
 	_ = db.DeleteEmailVerificationsByUser(a.DB, username)
 
@@ -514,7 +558,8 @@ func (a *App) ChangePassword(w http.ResponseWriter, r *http.Request) {
 // ─── helpers ──────────────────────────────────────────────────────────────────
 
 func (a *App) issueSession(w http.ResponseWriter, r *http.Request, username string) (accessToken, csrfToken string, err error) {
-	accessToken, err = auth.SignToken(a.privateKey(), a.Cfg.JWTIssuer, username, "account-manager", time.Hour)
+	priv, kid := a.signingKey()
+	accessToken, err = auth.SignToken(priv, a.Cfg.JWTIssuer, username, "account-manager", accessTokenTTL, kid)
 	if err != nil {
 		return
 	}
@@ -689,6 +734,10 @@ func (a *App) UpdateEmail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if _, ok := a.reserveEmailSend(username); !ok {
+		tooManyAttempts(w)
+		return
+	}
 	if err := a.sendEmailVerification(username, email); err != nil {
 		jsonErr(w, http.StatusInternalServerError, "Failed to send verification email — check SMTP settings")
 		return

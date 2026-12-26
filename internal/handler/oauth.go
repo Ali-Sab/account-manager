@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -93,6 +94,59 @@ func (a *App) authedUserFromCookie(r *http.Request) (string, bool) {
 	return username, valid
 }
 
+// authorizeURL builds the public authorize URL for the current request query.
+func (a *App) authorizeURL(rawQuery string) string {
+	return a.Cfg.JWTIssuer + "/authorize?" + rawQuery
+}
+
+// spaHandoffURL builds the SPA handoff URL: /accounts/?return_to=<authorize URL>,
+// optionally with expired=1.
+func (a *App) spaHandoffURL(rawQuery string, expired bool) string {
+	link, err := publicLink(a.Cfg.JWTIssuer, "return_to", a.authorizeURL(rawQuery))
+	if err != nil {
+		return spaBase
+	}
+	if expired {
+		return link + "&expired=1"
+	}
+	return link
+}
+
+// redirectWithParams adds query parameters to redirectURI, keeping any query
+// it already has, and encodes state safely.
+func redirectWithParams(w http.ResponseWriter, r *http.Request, redirectURI string, params url.Values) {
+	u, err := url.Parse(redirectURI)
+	if err != nil {
+		http.Error(w, "server_error", http.StatusInternalServerError)
+		return
+	}
+	q := u.Query()
+	for k, vs := range params {
+		q.Del(k)
+		for _, v := range vs {
+			q.Add(k, v)
+		}
+	}
+	u.RawQuery = q.Encode()
+	http.Redirect(w, r, u.String(), http.StatusFound)
+}
+
+func redirectWithCode(w http.ResponseWriter, r *http.Request, redirectURI, code, state string) {
+	q := url.Values{"code": {code}}
+	if state != "" {
+		q.Set("state", state)
+	}
+	redirectWithParams(w, r, redirectURI, q)
+}
+
+func redirectAccessDenied(w http.ResponseWriter, r *http.Request, redirectURI, state string) {
+	q := url.Values{"error": {"access_denied"}}
+	if state != "" {
+		q.Set("state", state)
+	}
+	redirectWithParams(w, r, redirectURI, q)
+}
+
 // GET /authorize
 func (a *App) AuthorizeGET(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
@@ -121,35 +175,103 @@ func (a *App) AuthorizeGET(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if username, ok := a.authedUserFromCookie(r); ok {
-		code := randomHex(32)
-		expiresAt := time.Now().Add(5 * time.Minute).UnixMilli()
-		_ = db.SaveOAuthAuthCode(a.DB, code, clientID, redirectURI, codeChallenge, codeChallengeMethod, expiresAt, username)
-		redirect := redirectURI + "?code=" + code
-		if state != "" {
-			redirect += "&state=" + state
-		}
-		http.Redirect(w, r, redirect, http.StatusFound)
+	// Deny from the handoff: no session needed, just the validated request.
+	if q.Get("decision") == "deny" {
+		redirectAccessDenied(w, r, redirectURI, state)
 		return
 	}
 
-	clientName := client.Name
-	if clientName == "" {
-		clientName = clientID
+	username, signedIn := a.authedUserFromCookie(r)
+	if !signedIn {
+		// The SPA owns the unauthenticated step.
+		http.Redirect(w, r, a.spaHandoffURL(r.URL.RawQuery, false), http.StatusFound)
+		return
 	}
-	csrfToken := middleware.GenerateCSRFToken(w, r, a.Cfg.CsrfSecret, a.Cfg.IsProd)
-	shortHost, fullHost := hostParts(r.Host)
-	renderAuthorizePage(w, authorizePageData{
-		ClientName:          clientName,
+
+	grant, err := db.GetOAuthGrant(a.DB, username, clientID)
+	if err != nil {
+		http.Error(w, "server_error", http.StatusInternalServerError)
+		return
+	}
+	if grant != nil && grant.Remember {
+		code := randomHex(32)
+		expiresAt := time.Now().Add(5 * time.Minute).UnixMilli()
+		if err := db.SaveOAuthAuthCode(a.DB, code, clientID, redirectURI, codeChallenge, codeChallengeMethod, expiresAt, username); err != nil {
+			http.Error(w, "server_error", http.StatusInternalServerError)
+			return
+		}
+		_ = db.TouchOAuthGrant(a.DB, username, clientID, time.Now().UnixMilli())
+		redirectWithCode(w, r, redirectURI, code, state)
+		return
+	}
+
+	a.renderConsent(w, r, consentData{
+		ClientName:          clientName(client),
 		ClientID:            clientID,
 		RedirectURI:         redirectURI,
 		CodeChallenge:       codeChallenge,
 		CodeChallengeMethod: codeChallengeMethod,
 		State:               state,
-		CSRFToken:           csrfToken,
+		Username:            username,
+		Remember:            grant == nil || grant.Remember,
+	})
+}
+
+func clientName(c *db.OAuthClient) string {
+	if c.Name != "" {
+		return c.Name
+	}
+	return c.ClientID
+}
+
+type consentData struct {
+	ClientName          string
+	ClientID            string
+	RedirectURI         string
+	CodeChallenge       string
+	CodeChallengeMethod string
+	State               string
+	Username            string
+	Remember            bool
+	ErrorMsg            string
+	CSRFToken           string
+}
+
+func (a *App) renderConsent(w http.ResponseWriter, r *http.Request, data consentData) {
+	user, _ := db.GetUser(a.DB, data.Username)
+	isAdmin := user != nil && user.IsAdmin
+	shortHost, fullHost := hostParts(r.Host)
+	switchURL := a.Cfg.JWTIssuer + "/logout?post_logout_redirect_uri=" +
+		url.QueryEscape(a.authorizeURL(a.authorizeQueryFromFields(data)))
+	renderAuthorizePage(w, authorizePageData{
+		ClientName:          data.ClientName,
+		ClientID:            data.ClientID,
+		RedirectURI:         data.RedirectURI,
+		CodeChallenge:       data.CodeChallenge,
+		CodeChallengeMethod: data.CodeChallengeMethod,
+		State:               data.State,
+		ErrorMsg:            data.ErrorMsg,
+		Username:            data.Username,
+		IsAdmin:             isAdmin,
+		Remember:            data.Remember,
+		SwitchURL:           switchURL,
+		CSRFToken:           middleware.GenerateCSRFToken(w, r, a.Cfg.CsrfSecret, a.Cfg.IsProd),
 		Host:                shortHost,
 		HostFull:            fullHost,
 	})
+}
+
+func (a *App) authorizeQueryFromFields(d consentData) string {
+	v := url.Values{}
+	v.Set("response_type", "code")
+	v.Set("client_id", d.ClientID)
+	v.Set("redirect_uri", d.RedirectURI)
+	v.Set("code_challenge", d.CodeChallenge)
+	v.Set("code_challenge_method", d.CodeChallengeMethod)
+	if d.State != "" {
+		v.Set("state", d.State)
+	}
+	return v.Encode()
 }
 
 // POST /authorize
@@ -160,86 +282,108 @@ func (a *App) AuthorizePOST(w http.ResponseWriter, r *http.Request) {
 	}
 	clientID := r.FormValue("client_id")
 	redirectURI := r.FormValue("redirect_uri")
+	responseType := r.FormValue("response_type")
 	codeChallenge := r.FormValue("code_challenge")
 	codeChallengeMethod := r.FormValue("code_challenge_method")
 	state := r.FormValue("state")
 	decision := r.FormValue("decision")
-	username := r.FormValue("username")
-	password := r.FormValue("password")
-	totp := r.FormValue("totp")
 
+	// Mirror AuthorizeGET validation so a forged POST cannot skip PKCE.
+	if responseType != "code" {
+		http.Error(w, "unsupported_response_type", http.StatusBadRequest)
+		return
+	}
 	client, _ := db.GetOAuthClient(a.DB, clientID)
-	if client == nil || !contains(client.RedirectURIs, redirectURI) {
-		http.Error(w, "invalid_request", http.StatusBadRequest)
+	if client == nil {
+		http.Error(w, "unknown_client", http.StatusBadRequest)
+		return
+	}
+	if !contains(client.RedirectURIs, redirectURI) {
+		http.Error(w, "invalid_redirect_uri", http.StatusBadRequest)
+		return
+	}
+	if codeChallenge == "" || codeChallengeMethod != "S256" {
+		http.Error(w, "pkce_required", http.StatusBadRequest)
+		return
+	}
+	if decision == "deny" {
+		redirectAccessDenied(w, r, redirectURI, state)
+		return
+	}
+	if decision != "allow" {
+		redirectAccessDenied(w, r, redirectURI, state)
 		return
 	}
 
-	clientName := client.Name
-	if clientName == "" {
-		clientName = clientID
+	username, signedIn := a.authedUserFromCookie(r)
+	if !signedIn {
+		query := a.authorizeQueryFromFields(consentData{
+			ClientID:            clientID,
+			RedirectURI:         redirectURI,
+			CodeChallenge:       codeChallenge,
+			CodeChallengeMethod: codeChallengeMethod,
+			State:               state,
+		})
+		http.Redirect(w, r, a.spaHandoffURL(query, true), http.StatusFound)
+		return
 	}
-	shortHost, fullHost := hostParts(r.Host)
-	pageData := authorizePageData{
-		ClientName:          clientName,
+
+	remember := r.FormValue("remember") == "1"
+	data := consentData{
+		ClientName:          clientName(client),
 		ClientID:            clientID,
 		RedirectURI:         redirectURI,
 		CodeChallenge:       codeChallenge,
 		CodeChallengeMethod: codeChallengeMethod,
 		State:               state,
-		Host:                shortHost,
-		HostFull:            fullHost,
+		Username:            username,
+		Remember:            remember,
 	}
-
-	if decision != "allow" {
-		redirect := redirectURI + "?error=access_denied"
-		if state != "" {
-			redirect += "&state=" + state
-		}
-		http.Redirect(w, r, redirect, http.StatusFound)
+	now := time.Now().UnixMilli()
+	if err := db.UpsertOAuthGrant(a.DB, username, clientID, remember, now); err != nil {
+		data.ErrorMsg = "That didn’t go through. Try again."
+		a.renderConsent(w, r, data)
 		return
 	}
-
-	// Always hash to prevent username-enumeration timing attacks.
-	user, _ := db.GetUser(a.DB, username)
-	salt := "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
-	if user != nil {
-		salt = user.Salt
-	}
-	hash := auth.HashPassword(password, salt)
-	if user == nil || hash != user.Hash {
-		pageData.ErrorMsg = "Incorrect username or password."
-		pageData.ErrorField = "password"
-		pageData.Username = username
-		pageData.CSRFToken = middleware.GenerateCSRFToken(w, r, a.Cfg.CsrfSecret, a.Cfg.IsProd)
-		renderAuthorizePage(w, pageData)
-		return
-	}
-	release, ok := a.reserveSecondFactor(user.Username)
-	if !ok {
-		pageData.ErrorMsg = fmt.Sprintf("Too many attempts. Try again in %d minutes.", int(middleware.LimitWindow/time.Minute))
-		pageData.Username = username
-		pageData.CSRFToken = middleware.GenerateCSRFToken(w, r, a.Cfg.CsrfSecret, a.Cfg.IsProd)
-		renderAuthorizePage(w, pageData)
-		return
-	}
-	if !auth.VerifyTOTP(user.TotpSecret, totp) {
-		pageData.ErrorMsg = "That code didn’t work. Codes change every 30 seconds — try the current one."
-		pageData.ErrorField = "totp"
-		pageData.Username = username
-		pageData.CSRFToken = middleware.GenerateCSRFToken(w, r, a.Cfg.CsrfSecret, a.Cfg.IsProd)
-		renderAuthorizePage(w, pageData)
-		return
-	}
-	release()
-
 	code := randomHex(32)
 	expiresAt := time.Now().Add(5 * time.Minute).UnixMilli()
-	_ = db.SaveOAuthAuthCode(a.DB, code, clientID, redirectURI, codeChallenge, codeChallengeMethod, expiresAt, user.Username)
-	redirect := redirectURI + "?code=" + code
-	if state != "" {
-		redirect += "&state=" + state
+	if err := db.SaveOAuthAuthCode(a.DB, code, clientID, redirectURI, codeChallenge, codeChallengeMethod, expiresAt, username); err != nil {
+		data.ErrorMsg = "That didn’t go through. Try again."
+		a.renderConsent(w, r, data)
+		return
 	}
-	http.Redirect(w, r, redirect, http.StatusFound)
+	_ = db.TouchOAuthGrant(a.DB, username, clientID, now)
+	redirectWithCode(w, r, redirectURI, code, state)
+}
+
+// GET /api/oauth/client — validated client details for the SPA handoff plate.
+func (a *App) OAuthClientInfo(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	q := r.URL.Query()
+	clientID := q.Get("client_id")
+	redirectURI := q.Get("redirect_uri")
+	if clientID == "" || redirectURI == "" {
+		jsonErr(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	client, err := db.GetOAuthClient(a.DB, clientID)
+	if err != nil {
+		jsonErr(w, http.StatusInternalServerError, "server_error")
+		return
+	}
+	if client == nil {
+		jsonErr(w, http.StatusNotFound, "unknown_client")
+		return
+	}
+	if !contains(client.RedirectURIs, redirectURI) {
+		jsonErr(w, http.StatusBadRequest, "invalid_redirect_uri")
+		return
+	}
+	jsonOK(w, map[string]string{
+		"clientId":    client.ClientID,
+		"name":        clientName(client),
+		"redirectUri": redirectURI,
+	})
 }
 
 // ─── Token endpoint ───────────────────────────────────────────────────────────
@@ -343,18 +487,12 @@ func (a *App) issueOAuthTokens(w http.ResponseWriter, client *db.OAuthClient, us
 		return
 	}
 
-	isMCP := client.Audience == "mcp"
-	var accessExpiry time.Duration
-	var accessSeconds int
-	if isMCP {
-		accessExpiry = 30 * 24 * time.Hour
-		accessSeconds = 30 * 24 * 60 * 60
-	} else {
-		accessExpiry = time.Hour
-		accessSeconds = 3600
-	}
+	// Every OAuth access token (normal apps and MCP clients) lasts 15 minutes.
+	const accessExpiry = 15 * time.Minute
+	const accessSeconds = 900
 
-	accessToken, err := auth.SignOAuthAccessToken(a.privateKey(), a.Cfg.JWTIssuer, username, client.Audience, user.IsAdmin, user.ID, accessExpiry)
+	priv, kid := a.signingKey()
+	accessToken, err := auth.SignOAuthAccessToken(priv, a.Cfg.JWTIssuer, username, client.Audience, user.IsAdmin, user.ID, accessExpiry, kid)
 	if err != nil {
 		jsonErr(w, http.StatusInternalServerError, "server_error")
 		return
@@ -371,6 +509,7 @@ func (a *App) issueOAuthTokens(w http.ResponseWriter, client *db.OAuthClient, us
 		jsonErr(w, http.StatusInternalServerError, "server_error")
 		return
 	}
+	_ = db.TouchOAuthGrant(a.DB, username, client.ClientID, time.Now().UnixMilli())
 
 	jsonOK(w, map[string]any{
 		"access_token":  accessToken,

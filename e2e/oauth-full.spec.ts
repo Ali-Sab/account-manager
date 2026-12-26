@@ -2,7 +2,7 @@
 // Also covers: SSO skip (authed cookie), denial, logout, discovery endpoints.
 import { test, expect } from "@playwright/test";
 import * as crypto from "crypto";
-import { apiSetup, apiLogin, generateTOTP, getOAuthClientSecret, BASE, getGamebacklogRedirectUri } from "./helpers";
+import { apiSetup, apiLogin, getOAuthClientSecret, queryDB, BASE, getGamebacklogRedirectUri } from "./helpers";
 
 function pkce() {
   const verifier = crypto.randomBytes(32).toString("base64url");
@@ -10,7 +10,7 @@ function pkce() {
   return { verifier, challenge };
 }
 
-// Obtain an auth code via POST /authorize (credentials in form).
+// Obtain an auth code through the signed-in consent POST (or a remembered grant's 302).
 async function getAuthCode(
   request: any,
   username: string,
@@ -18,34 +18,37 @@ async function getAuthCode(
   totpSecret: string,
   redirectUri: string,
   challenge: string,
-  state = "teststate"
+  state = "teststate",
+  remember = "0"
 ): Promise<string> {
+  await apiLogin(request, BASE, username, password, totpSecret);
   const authorizeURL =
     `${BASE}/authorize?client_id=gamebacklog-web` +
     `&redirect_uri=${encodeURIComponent(redirectUri)}` +
     `&response_type=code&code_challenge=${challenge}&code_challenge_method=S256&state=${state}`;
 
-  const getResp = await request.get(authorizeURL);
-  const html = await getResp.text();
-  const csrfMatch = html.match(/name="_csrf"\s+value="([^"]+)"/);
-  const csrfToken = csrfMatch?.[1] ?? "";
-
-  const postResp = await request.post(`${BASE}/authorize`, {
-    form: {
-      client_id: "gamebacklog-web",
-      redirect_uri: redirectUri,
-      code_challenge: challenge,
-      code_challenge_method: "S256",
-      state,
-      decision: "allow",
-      username,
-      password,
-      totp: generateTOTP(totpSecret),
-      _csrf: csrfToken,
-    },
-    maxRedirects: 0,
-  });
-  const location = postResp.headers()["location"] ?? "";
+  const getResp = await request.get(authorizeURL, { maxRedirects: 0 });
+  let location = getResp.headers()["location"] ?? "";
+  if (getResp.status() !== 302) {
+    const html = await getResp.text();
+    const csrfToken = html.match(/name="_csrf"\s+value="([^"]+)"/)?.[1] ?? "";
+    const postResp = await request.post(`${BASE}/authorize`, {
+      headers: { "X-CSRF-Token": csrfToken },
+      form: {
+        client_id: "gamebacklog-web",
+        redirect_uri: redirectUri,
+        response_type: "code",
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+        state,
+        decision: "allow",
+        remember,
+        _csrf: csrfToken,
+      },
+      maxRedirects: 0,
+    });
+    location = postResp.headers()["location"] ?? "";
+  }
   const match = location.match(/[?&]code=([^&]+)/);
   if (!match) throw new Error(`No code in redirect: ${location}`);
   return match[1];
@@ -296,54 +299,72 @@ test.describe("OAuth full flow", () => {
     expect(replayResp.status()).toBe(400);
   });
 
-  // ── SSO skip ──────────────────────────────────────────────────────────────────
+  // ── SSO skip (remembered grant) ────────────────────────────────────────────────
 
-  test("GET /authorize with valid session cookie skips consent and redirects with code", async ({
+  test("GET /authorize with a remembered grant skips consent and redirects with code", async ({
     request,
   }) => {
-    // apiLogin sets the refreshToken cookie in this request context.
     await apiLogin(request, BASE, "alice", "password1234", totpSecret);
-
-    const { challenge } = pkce();
-    const resp = await request.get(
-      `${BASE}/authorize?client_id=gamebacklog-web` +
-        `&redirect_uri=${encodeURIComponent(redirectUri)}` +
-        `&response_type=code&code_challenge=${challenge}&code_challenge_method=S256&state=sso`,
-      { maxRedirects: 0 }
+    const choreRedirect = queryDB(
+      "SELECT json_extract(redirect_uris, '$[0]') FROM oauth_clients WHERE client_id = 'chore-chart'"
     );
-    expect(resp.status()).toBe(302);
-    const location = resp.headers()["location"] ?? "";
+    const { challenge } = pkce();
+    const baseURL =
+      `${BASE}/authorize?client_id=chore-chart` +
+      `&redirect_uri=${encodeURIComponent(choreRedirect)}` +
+      `&response_type=code&code_challenge=${challenge}&code_challenge_method=S256`;
+
+    // First visit: consent page, allow with Remember checked.
+    const getResp = await request.get(baseURL, { maxRedirects: 0 });
+    expect(getResp.status()).toBe(200);
+    const html = await getResp.text();
+    expect(html).toContain("Allow Chore Chart?");
+    const csrfToken = html.match(/name="_csrf"\s+value="([^"]+)"/)?.[1] ?? "";
+    const allowResp = await request.post(`${BASE}/authorize`, {
+      headers: { "X-CSRF-Token": csrfToken },
+      form: {
+        client_id: "chore-chart",
+        redirect_uri: choreRedirect,
+        response_type: "code",
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+        state: "sso",
+        decision: "allow",
+        remember: "1",
+        _csrf: csrfToken,
+      },
+      maxRedirects: 0,
+    });
+    expect(allowResp.status()).toBe(302);
+    expect(allowResp.headers()["location"]).toContain("code=");
+
+    // Second visit: remembered grant auto-issues the code.
+    const ssoResp = await request.get(`${baseURL}&state=sso`, { maxRedirects: 0 });
+    expect(ssoResp.status()).toBe(302);
+    const location = ssoResp.headers()["location"] ?? "";
     expect(location).toContain("code=");
     expect(location).toContain("state=sso");
   });
 
-  // ── Denial ────────────────────────────────────────────────────────────────────
+  // ── Denial and handoff ────────────────────────────────────────────────────────
 
   test("POST /authorize with decision=deny redirects with error=access_denied", async ({
     request,
   }) => {
     const { challenge } = pkce();
-    const authorizeURL =
-      `${BASE}/authorize?client_id=gamebacklog-web` +
-      `&redirect_uri=${encodeURIComponent(redirectUri)}` +
-      `&response_type=code&code_challenge=${challenge}&code_challenge_method=S256&state=denied`;
-
-    const getResp = await request.get(authorizeURL);
-    const html = await getResp.text();
-    const csrfMatch = html.match(/name="_csrf"\s+value="([^"]+)"/);
-    const csrfToken = csrfMatch?.[1] ?? "";
+    const csrfResp = await request.get(`${BASE}/api/auth/csrf`);
+    const { csrfToken } = await csrfResp.json();
 
     const postResp = await request.post(`${BASE}/authorize`, {
+      headers: { "X-CSRF-Token": csrfToken },
       form: {
         client_id: "gamebacklog-web",
         redirect_uri: redirectUri,
+        response_type: "code",
         code_challenge: challenge,
         code_challenge_method: "S256",
         state: "denied",
         decision: "deny",
-        username: "alice",
-        password: "password1234",
-        totp: generateTOTP(totpSecret),
         _csrf: csrfToken,
       },
       maxRedirects: 0,
@@ -353,139 +374,83 @@ test.describe("OAuth full flow", () => {
     expect(location).toContain("state=denied");
   });
 
-  test("POST /authorize with wrong password re-renders login form (not a redirect)", async ({
+  test("GET /authorize with decision=deny redirects with error=access_denied (handoff Cancel)", async ({
     request,
   }) => {
     const { challenge } = pkce();
-    const authorizeURL =
+    const resp = await request.get(
       `${BASE}/authorize?client_id=gamebacklog-web` +
-      `&redirect_uri=${encodeURIComponent(redirectUri)}` +
-      `&response_type=code&code_challenge=${challenge}&code_challenge_method=S256`;
+        `&redirect_uri=${encodeURIComponent(redirectUri)}` +
+        `&response_type=code&code_challenge=${challenge}&code_challenge_method=S256&state=cancel` +
+        `&decision=deny`,
+      { maxRedirects: 0 }
+    );
+    expect(resp.status()).toBe(302);
+    const location = resp.headers()["location"] ?? "";
+    expect(location).toContain("error=access_denied");
+    expect(location).toContain("state=cancel");
+  });
 
-    const getResp = await request.get(authorizeURL);
-    const html = await getResp.text();
-    const csrfMatch = html.match(/name="_csrf"\s+value="([^"]+)"/);
-    const csrfToken = csrfMatch?.[1] ?? "";
+  test("POST /authorize allow without session redirects to the SPA handoff with expired=1", async ({
+    request,
+  }) => {
+    const { challenge } = pkce();
+    const csrfResp = await request.get(`${BASE}/api/auth/csrf`);
+    const { csrfToken } = await csrfResp.json();
 
     const postResp = await request.post(`${BASE}/authorize`, {
+      headers: { "X-CSRF-Token": csrfToken },
       form: {
         client_id: "gamebacklog-web",
         redirect_uri: redirectUri,
+        response_type: "code",
         code_challenge: challenge,
         code_challenge_method: "S256",
+        state: "expired",
         decision: "allow",
-        username: "alice",
-        password: "wrongpassword",
-        totp: "000000",
         _csrf: csrfToken,
       },
       maxRedirects: 0,
     });
-    // Server re-renders the form with an error — 200, not a redirect.
-    expect(postResp.status()).toBe(200);
-    const errorHtml = await postResp.text();
-    expect(errorHtml).toContain("Incorrect username or password");
+    expect(postResp.status()).toBe(302);
+    const location = postResp.headers()["location"] ?? "";
+    expect(location).toContain("/accounts/?return_to=");
+    expect(location).toContain("expired=1");
   });
 
-  test("wrong password: re-rendered form has fresh CSRF — retry with correct credentials redirects with code", async ({
+  test("POST /authorize allow with an unchecked Remember stores remember=0 and keeps asking", async ({
     request,
   }) => {
+    await apiLogin(request, BASE, "alice", "password1234", totpSecret);
     const { challenge } = pkce();
     const authorizeURL =
       `${BASE}/authorize?client_id=gamebacklog-web` +
       `&redirect_uri=${encodeURIComponent(redirectUri)}` +
       `&response_type=code&code_challenge=${challenge}&code_challenge_method=S256`;
-
-    const getResp = await request.get(authorizeURL);
-    const csrf1 = (await getResp.text()).match(/name="_csrf"\s+value="([^"]+)"/)![1];
-
-    const badResp = await request.post(`${BASE}/authorize`, {
+    const getResp = await request.get(authorizeURL, { maxRedirects: 0 });
+    expect(getResp.status()).toBe(200);
+    const html = await getResp.text();
+    const csrfToken = html.match(/name="_csrf"\s+value="([^"]+)"/)?.[1] ?? "";
+    const allowResp = await request.post(`${BASE}/authorize`, {
+      headers: { "X-CSRF-Token": csrfToken },
       form: {
         client_id: "gamebacklog-web",
         redirect_uri: redirectUri,
+        response_type: "code",
         code_challenge: challenge,
         code_challenge_method: "S256",
         decision: "allow",
-        username: "alice",
-        password: "wrongpassword",
-        totp: "000000",
-        _csrf: csrf1,
+        _csrf: csrfToken,
       },
       maxRedirects: 0,
     });
-    expect(badResp.status()).toBe(200);
-    const errorHtml = await badResp.text();
-    const csrf2 = errorHtml.match(/name="_csrf"\s+value="([^"]+)"/)![1];
-    expect(csrf2).toBeTruthy();
+    expect(allowResp.status()).toBe(302);
+    expect(allowResp.headers()["location"]).toContain("code=");
 
-    const goodResp = await request.post(`${BASE}/authorize`, {
-      form: {
-        client_id: "gamebacklog-web",
-        redirect_uri: redirectUri,
-        code_challenge: challenge,
-        code_challenge_method: "S256",
-        decision: "allow",
-        username: "alice",
-        password: "password1234",
-        totp: generateTOTP(totpSecret),
-        _csrf: csrf2,
-      },
-      maxRedirects: 0,
-    });
-    expect(goodResp.status()).toBe(302);
-    expect(goodResp.headers()["location"]).toContain("code=");
-  });
-
-  test("wrong TOTP: re-rendered form has fresh CSRF — retry with correct TOTP redirects with code", async ({
-    request,
-  }) => {
-    const { challenge } = pkce();
-    const authorizeURL =
-      `${BASE}/authorize?client_id=gamebacklog-web` +
-      `&redirect_uri=${encodeURIComponent(redirectUri)}` +
-      `&response_type=code&code_challenge=${challenge}&code_challenge_method=S256`;
-
-    const getResp = await request.get(authorizeURL);
-    const csrf1 = (await getResp.text()).match(/name="_csrf"\s+value="([^"]+)"/)![1];
-
-    const badResp = await request.post(`${BASE}/authorize`, {
-      form: {
-        client_id: "gamebacklog-web",
-        redirect_uri: redirectUri,
-        code_challenge: challenge,
-        code_challenge_method: "S256",
-        decision: "allow",
-        username: "alice",
-        password: "password1234",
-        totp: "000000",
-        _csrf: csrf1,
-      },
-      maxRedirects: 0,
-    });
-    expect(badResp.status()).toBe(200);
-    const errorHtml = await badResp.text();
-    expect(errorHtml).toContain("That code didn’t work. Codes change every 30 seconds — try the current one.");
-    expect(errorHtml).toContain('role="alert"');
-    expect(errorHtml).toContain('aria-invalid="true"');
-    const csrf2 = errorHtml.match(/name="_csrf"\s+value="([^"]+)"/)![1];
-    expect(csrf2).toBeTruthy();
-
-    const goodResp = await request.post(`${BASE}/authorize`, {
-      form: {
-        client_id: "gamebacklog-web",
-        redirect_uri: redirectUri,
-        code_challenge: challenge,
-        code_challenge_method: "S256",
-        decision: "allow",
-        username: "alice",
-        password: "password1234",
-        totp: generateTOTP(totpSecret),
-        _csrf: csrf2,
-      },
-      maxRedirects: 0,
-    });
-    expect(goodResp.status()).toBe(302);
-    expect(goodResp.headers()["location"]).toContain("code=");
+    const again = await request.get(authorizeURL, { maxRedirects: 0 });
+    expect(again.status()).toBe(200);
+    const againHtml = await again.text();
+    expect(againHtml).toContain("You’ll be asked again next time Game Backlog asks for your account.");
   });
 
   // ── Logout ────────────────────────────────────────────────────────────────────
@@ -551,23 +516,17 @@ test.describe("OAuth full flow", () => {
 
   test("POST /authorize with unregistered redirect_uri returns 400", async ({ request }) => {
     const { challenge } = pkce();
-    const getResp = await request.get(
-      `${BASE}/authorize?client_id=gamebacklog-web` +
-        `&redirect_uri=${encodeURIComponent(redirectUri)}` +
-        `&response_type=code&code_challenge=${challenge}&code_challenge_method=S256`
-    );
-    const csrfToken = (await getResp.text()).match(/name="_csrf"\s+value="([^"]+)"/)![1];
+    const csrfResp = await request.get(`${BASE}/api/auth/csrf`);
+    const { csrfToken } = await csrfResp.json();
 
     const resp = await request.post(`${BASE}/authorize`, {
+      headers: { "X-CSRF-Token": csrfToken },
       form: {
         client_id: "gamebacklog-web",
         redirect_uri: "http://evil.com/steal",
         code_challenge: challenge,
         code_challenge_method: "S256",
         decision: "allow",
-        username: "alice",
-        password: "password1234",
-        totp: generateTOTP(totpSecret),
         _csrf: csrfToken,
       },
       maxRedirects: 0,
@@ -633,16 +592,16 @@ test.describe("OAuth full flow", () => {
 
   // ── /oauth/* alias routes ─────────────────────────────────────────────────────
 
-  test("/oauth/authorize aliases /authorize (GET renders consent page)", async ({ request }) => {
+  test("/oauth/authorize aliases /authorize (anonymous GET redirects to handoff)", async ({ request }) => {
     const { challenge } = pkce();
     const resp = await request.get(
       `${BASE}/oauth/authorize?client_id=gamebacklog-web` +
         `&redirect_uri=${encodeURIComponent(redirectUri)}` +
-        `&response_type=code&code_challenge=${challenge}&code_challenge_method=S256`
+        `&response_type=code&code_challenge=${challenge}&code_challenge_method=S256`,
+      { maxRedirects: 0 }
     );
-    expect(resp.ok()).toBe(true);
-    const html = await resp.text();
-    expect(html).toContain("Authorize");
+    expect(resp.status()).toBe(302);
+    expect(resp.headers()["location"] ?? "").toContain("/accounts/?return_to=");
   });
 
   test("GET /token returns probe response", async ({ request }) => {

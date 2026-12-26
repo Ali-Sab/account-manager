@@ -1,11 +1,15 @@
 package handler
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"account-manager/internal/auth"
 	"account-manager/internal/db"
@@ -166,12 +170,12 @@ func (a *App) WebAuthnRegisterFinish(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := db.CreateUser(a.DB, &db.User{
-		Username:  state.Username,
-		Hash:      state.Hash,
-		Salt:      state.Salt,
+		Username:   state.Username,
+		Hash:       state.Hash,
+		Salt:       state.Salt,
 		TotpSecret: "",
-		IsAdmin:   true,
-		CreatedAt: time.Now().UnixMilli(),
+		IsAdmin:    true,
+		CreatedAt:  time.Now().UnixMilli(),
 	}); err != nil {
 		jsonErr(w, http.StatusInternalServerError, "Registration failed")
 		return
@@ -238,6 +242,44 @@ func (a *App) WebAuthnAddDeviceStart(w http.ResponseWriter, r *http.Request) {
 	jsonOK(w, creation)
 }
 
+// extractOptionalName pulls an optional "name" string from a JSON object body
+// and leaves the rest of the body intact for go-webauthn to parse.
+func extractOptionalName(r *http.Request) (name string, err error) {
+	if r.Body == nil {
+		return "", nil
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+	if err != nil {
+		return "", err
+	}
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(body, &payload); err == nil && payload != nil {
+		if raw, ok := payload["name"]; ok {
+			if len(raw) > 0 && raw[0] == '"' {
+				var s string
+				if json.Unmarshal(raw, &s) == nil {
+					name = strings.TrimSpace(s)
+				}
+			}
+			delete(payload, "name")
+			if rest, err := json.Marshal(payload); err == nil {
+				body = rest
+			}
+		}
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	return name, nil
+}
+
+// passkeyDeviceName returns the requested name or the default Device <n>.
+func passkeyDeviceName(requested string, existingCount int) string {
+	name := strings.TrimSpace(requested)
+	if name != "" {
+		return name
+	}
+	return fmt.Sprintf("Device %d", existingCount+1)
+}
+
 // POST /api/webauthn/add-device/finish  (requireAuth)
 func (a *App) WebAuthnAddDeviceFinish(w http.ResponseWriter, r *http.Request) {
 	username := usernameFromContext(r)
@@ -251,6 +293,15 @@ func (a *App) WebAuthnAddDeviceFinish(w http.ResponseWriter, r *http.Request) {
 	state, _ := db.ReadWebAuthnSession(a.DB, purpose)
 	if state == nil || time.Now().UnixMilli()-state.CreatedAt > 10*60*1000 {
 		jsonErr(w, http.StatusBadRequest, "Session expired")
+		return
+	}
+	requestedName, err := extractOptionalName(r)
+	if err != nil {
+		jsonErr(w, http.StatusBadRequest, "Invalid request")
+		return
+	}
+	if utf8.RuneCountInString(requestedName) > 40 {
+		jsonErr(w, http.StatusBadRequest, "That name is too long. Use 40 characters or fewer.")
 		return
 	}
 	existing, _ := db.ReadPasskeyCredentialsByUser(a.DB, username)
@@ -272,7 +323,7 @@ func (a *App) WebAuthnAddDeviceFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	deviceName := fmt.Sprintf("Device %d", len(existing)+1)
+	deviceName := passkeyDeviceName(requestedName, len(existing))
 	if err := db.WritePasskeyCredential(a.DB, &db.PasskeyCredential{
 		CredentialID:   base64.RawURLEncoding.EncodeToString(cred.ID),
 		Username:       username,
@@ -422,3 +473,34 @@ func (a *App) WebAuthnDeleteCredential(w http.ResponseWriter, r *http.Request) {
 	jsonOK(w, map[string]bool{"ok": true})
 }
 
+// PATCH /api/webauthn/credentials/:id  (requireAuth + csrfProtect)
+func (a *App) WebAuthnRenameCredential(w http.ResponseWriter, r *http.Request) {
+	username := usernameFromContext(r)
+	id := chi.URLParam(r, "id")
+	var body struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		jsonErr(w, http.StatusBadRequest, "Invalid request")
+		return
+	}
+	name := strings.TrimSpace(body.Name)
+	if name == "" {
+		jsonErr(w, http.StatusBadRequest, "Enter a name for this passkey.")
+		return
+	}
+	if utf8.RuneCountInString(name) > 40 {
+		jsonErr(w, http.StatusBadRequest, "That name is too long. Use 40 characters or fewer.")
+		return
+	}
+	found, err := db.UpdatePasskeyNameForUser(a.DB, id, username, name)
+	if err != nil {
+		jsonErr(w, http.StatusInternalServerError, "Failed to rename passkey")
+		return
+	}
+	if !found {
+		jsonErr(w, http.StatusNotFound, "Passkey not found")
+		return
+	}
+	jsonOK(w, map[string]bool{"ok": true})
+}
