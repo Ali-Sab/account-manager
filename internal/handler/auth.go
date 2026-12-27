@@ -2,12 +2,14 @@ package handler
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"html/template"
 	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +18,56 @@ import (
 	"account-manager/internal/mailer"
 	"account-manager/internal/middleware"
 )
+
+// Failed-password lockout: after loginLockoutMax wrong passwords for one
+// account, password sign-in is refused until loginLockoutDuration after the
+// failure that reached the limit. An unlocked count expires after
+// loginLockoutWindow without a new failure.
+const (
+	loginLockoutMax      = 5
+	loginLockoutWindow   = 24 * time.Hour
+	loginLockoutDuration = 24 * time.Hour
+)
+
+// loginLockoutMaxKeyLen is the longest username stored raw as a lockout key,
+// in bytes. Longer names are stored under a sha256 digest (see
+// loginLockoutKey), so row keys stay bounded and no username is exempt.
+const loginLockoutMaxKeyLen = 128
+
+// loginLockoutMessage is the 429 error for a locked account. It is identical
+// for known and unknown usernames.
+const loginLockoutMessage = "Too many failed sign-in attempts. Wait 24 hours, try a passkey, or reset your password."
+
+// loginLockoutKey returns the lockout key for a submitted username: trimmed,
+// case kept (user lookup is exact-match and case-sensitive). A trimmed name
+// longer than loginLockoutMaxKeyLen bytes becomes "sha256:" + lowercase hex
+// sha256 of the trimmed name, so every username is tracked with a bounded key.
+func loginLockoutKey(raw string) string {
+	key := strings.TrimSpace(raw)
+	if len(key) > loginLockoutMaxKeyLen {
+		sum := sha256.Sum256([]byte(key))
+		return "sha256:" + hex.EncodeToString(sum[:])
+	}
+	return key
+}
+
+// isTrackableLockoutKey reports whether key can be tracked: every non-empty
+// key. There is no format gate (first-run WebAuthn registration stores
+// unvalidated usernames); empty is the only untracked key.
+func isTrackableLockoutKey(key string) bool {
+	return key != ""
+}
+
+// writeLoginLocked sends the 429 for a locked account with Retry-After set to
+// the whole seconds until lockedUntil (at least 1).
+func writeLoginLocked(w http.ResponseWriter, lockedUntil, nowMillis int64) {
+	secs := (lockedUntil - nowMillis + 999) / 1000
+	if secs < 1 {
+		secs = 1
+	}
+	w.Header().Set("Retry-After", strconv.FormatInt(secs, 10))
+	jsonErr(w, http.StatusTooManyRequests, loginLockoutMessage)
+}
 
 // POST /api/auth/login
 func (a *App) Login(w http.ResponseWriter, r *http.Request) {
@@ -28,7 +80,23 @@ func (a *App) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, _ := db.GetUser(a.DB, body.Username)
+	key := loginLockoutKey(body.Username)
+	track := isTrackableLockoutKey(key)
+	now := time.Now().UnixMilli()
+	if track {
+		lockedUntil, allowed, err := db.ReserveLoginAttempt(a.DB, key, now, loginLockoutWindow.Milliseconds(), loginLockoutMax, loginLockoutDuration.Milliseconds())
+		if err != nil {
+			log.Printf("login lockout: reserve: %v", err)
+			jsonErr(w, http.StatusInternalServerError, "Login failed")
+			return
+		}
+		if !allowed {
+			writeLoginLocked(w, lockedUntil, now)
+			return
+		}
+	}
+
+	user, _ := db.GetUser(a.DB, strings.TrimSpace(body.Username))
 
 	// Always hash to prevent username-enumeration timing attacks.
 	salt := "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
@@ -39,6 +107,12 @@ func (a *App) Login(w http.ResponseWriter, r *http.Request) {
 	if user == nil || hash != user.Hash {
 		jsonErr(w, http.StatusUnauthorized, "Invalid credentials")
 		return
+	}
+
+	if track {
+		if err := db.ClearLoginLockout(a.DB, key); err != nil {
+			log.Printf("login lockout: clear on success: %v", err)
+		}
 	}
 
 	priv, kid := a.signingKey()
@@ -485,6 +559,7 @@ func (a *App) DeleteAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = db.DeletePasswordResetTokensByUser(a.DB, username)
 	_ = db.DeleteEmailVerificationsByUser(a.DB, username)
+	_ = db.ClearLoginLockout(a.DB, loginLockoutKey(username))
 
 	http.SetCookie(w, &http.Cookie{
 		Name:    "refreshToken",
@@ -544,6 +619,9 @@ func (a *App) ChangePassword(w http.ResponseWriter, r *http.Request) {
 	if err := db.UpdateUser(a.DB, user); err != nil {
 		jsonErr(w, http.StatusInternalServerError, "Password change failed")
 		return
+	}
+	if err := db.ClearLoginLockout(a.DB, loginLockoutKey(username)); err != nil {
+		log.Printf("change-password lockout: clear: %v", err)
 	}
 	defer a.revokeCloudBackupSecondPass(username)
 	if err := db.DeleteRefreshTokensByUser(a.DB, username); err != nil {
@@ -691,6 +769,9 @@ func (a *App) ResetPassword(w http.ResponseWriter, r *http.Request) {
 	if err := db.UpdateUser(a.DB, user); err != nil {
 		jsonErr(w, http.StatusInternalServerError, "Reset failed")
 		return
+	}
+	if err := db.ClearLoginLockout(a.DB, loginLockoutKey(username)); err != nil {
+		log.Printf("reset lockout: clear: %v", err)
 	}
 	defer a.revokeCloudBackupSecondPass(username)
 	db.DeleteRefreshTokensByUser(a.DB, username)       //nolint:errcheck

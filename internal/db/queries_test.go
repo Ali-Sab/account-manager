@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -487,5 +488,371 @@ func TestMigrateClearsNonExemptClientSecrets(t *testing.T) {
 	}
 	if cb3.ClientSecret != "" {
 		t.Errorf("cloud-backup ClientSecret after no-op open = %q, want erased", cb3.ClientSecret)
+	}
+}
+
+// ─── Login lockouts ───────────────────────────────────────────────────────────
+
+const (
+	lockoutDayMs  int64 = 24 * 60 * 60 * 1000
+	lockoutHourMs int64 = 60 * 60 * 1000
+	lockoutMax    int   = 5
+)
+
+func TestLoginLockout_ReserveUntilLock(t *testing.T) {
+	db := openTestDB(t)
+	t0 := int64(1_700_000_000_000)
+
+	until, err := LoginLockedUntil(db, "alice", t0)
+	if err != nil {
+		t.Fatalf("LoginLockedUntil(fresh): %v", err)
+	}
+	if until != 0 {
+		t.Fatalf("fresh LoginLockedUntil = %d, want 0", until)
+	}
+
+	for i := 1; i <= lockoutMax-1; i++ {
+		got, allowed, err := ReserveLoginAttempt(db, "alice", t0, lockoutDayMs, lockoutMax, lockoutDayMs)
+		if err != nil {
+			t.Fatalf("ReserveLoginAttempt #%d: %v", i, err)
+		}
+		if !allowed {
+			t.Fatalf("ReserveLoginAttempt #%d allowed = false, want true", i)
+		}
+		if got != 0 {
+			t.Fatalf("ReserveLoginAttempt #%d = %d, want 0", i, got)
+		}
+		until, err = LoginLockedUntil(db, "alice", t0)
+		if err != nil {
+			t.Fatalf("LoginLockedUntil after #%d: %v", i, err)
+		}
+		if until != 0 {
+			t.Fatalf("LoginLockedUntil after #%d = %d, want 0", i, until)
+		}
+	}
+
+	got, allowed, err := ReserveLoginAttempt(db, "alice", t0, lockoutDayMs, lockoutMax, lockoutDayMs)
+	if err != nil {
+		t.Fatalf("ReserveLoginAttempt #%d: %v", lockoutMax, err)
+	}
+	if !allowed {
+		t.Fatalf("ReserveLoginAttempt #%d allowed = false, want true (the attempt that reaches the limit is allowed)", lockoutMax)
+	}
+	want := t0 + lockoutDayMs
+	if got != want {
+		t.Fatalf("ReserveLoginAttempt #%d = %d, want %d", lockoutMax, got, want)
+	}
+	until, err = LoginLockedUntil(db, "alice", t0+1)
+	if err != nil {
+		t.Fatalf("LoginLockedUntil at t0+1: %v", err)
+	}
+	if until != want {
+		t.Fatalf("LoginLockedUntil at t0+1 = %d, want %d", until, want)
+	}
+
+	// The next reserve is refused and changes nothing.
+	got, allowed, err = ReserveLoginAttempt(db, "alice", t0+1, lockoutDayMs, lockoutMax, lockoutDayMs)
+	if err != nil {
+		t.Fatalf("ReserveLoginAttempt while locked: %v", err)
+	}
+	if allowed {
+		t.Errorf("ReserveLoginAttempt while locked allowed = true, want false")
+	}
+	if got != want {
+		t.Errorf("ReserveLoginAttempt while locked = %d, want %d", got, want)
+	}
+	var count int
+	var updatedAt int64
+	if err := db.QueryRow("SELECT fail_count, updated_at FROM login_lockouts WHERE username = 'alice'").Scan(&count, &updatedAt); err != nil {
+		t.Fatalf("query lockout row: %v", err)
+	}
+	if count != lockoutMax {
+		t.Errorf("fail_count while locked = %d, want %d", count, lockoutMax)
+	}
+	if updatedAt != t0 {
+		t.Errorf("updated_at while locked = %d, want %d (row unchanged)", updatedAt, t0)
+	}
+}
+
+func TestLoginLockout_LockedExpires(t *testing.T) {
+	db := openTestDB(t)
+	t0 := int64(1_700_000_000_000)
+
+	for i := 1; i <= lockoutMax; i++ {
+		if _, allowed, err := ReserveLoginAttempt(db, "alice", t0, lockoutDayMs, lockoutMax, lockoutDayMs); err != nil || !allowed {
+			t.Fatalf("ReserveLoginAttempt #%d: allowed=%v err=%v", i, allowed, err)
+		}
+	}
+
+	until, err := LoginLockedUntil(db, "alice", t0+lockoutDayMs)
+	if err != nil {
+		t.Fatalf("LoginLockedUntil at expiry: %v", err)
+	}
+	if until != 0 {
+		t.Fatalf("LoginLockedUntil at expiry = %d, want 0", until)
+	}
+
+	got, allowed, err := ReserveLoginAttempt(db, "alice", t0+lockoutDayMs+1, lockoutDayMs, lockoutMax, lockoutDayMs)
+	if err != nil {
+		t.Fatalf("ReserveLoginAttempt after expiry: %v", err)
+	}
+	if !allowed {
+		t.Errorf("ReserveLoginAttempt after expiry allowed = false, want true")
+	}
+	if got != 0 {
+		t.Errorf("ReserveLoginAttempt after expiry = %d, want 0", got)
+	}
+	var count int
+	if err := db.QueryRow("SELECT fail_count FROM login_lockouts WHERE username = 'alice'").Scan(&count); err != nil {
+		t.Fatalf("query fail_count: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("fail_count after expiry = %d, want 1", count)
+	}
+}
+
+func TestLoginLockout_CountResetsAfterWindow(t *testing.T) {
+	db := openTestDB(t)
+	t0 := int64(1_700_000_000_000)
+
+	for i := 1; i <= 4; i++ {
+		got, allowed, err := ReserveLoginAttempt(db, "alice", t0, lockoutDayMs, lockoutMax, lockoutDayMs)
+		if err != nil {
+			t.Fatalf("ReserveLoginAttempt at t0 #%d: %v", i, err)
+		}
+		if !allowed {
+			t.Fatalf("ReserveLoginAttempt at t0 #%d allowed = false, want true", i)
+		}
+		if got != 0 {
+			t.Fatalf("ReserveLoginAttempt at t0 #%d = %d, want 0", i, got)
+		}
+	}
+
+	t1 := t0 + lockoutDayMs + 1
+	got, allowed, err := ReserveLoginAttempt(db, "alice", t1, lockoutDayMs, lockoutMax, lockoutDayMs)
+	if err != nil {
+		t.Fatalf("ReserveLoginAttempt at t1: %v", err)
+	}
+	if !allowed {
+		t.Fatalf("ReserveLoginAttempt at t1 allowed = false, want true")
+	}
+	if got != 0 {
+		t.Fatalf("ReserveLoginAttempt at t1 = %d, want 0 (window reset)", got)
+	}
+	var count int
+	if err := db.QueryRow("SELECT fail_count FROM login_lockouts WHERE username = 'alice'").Scan(&count); err != nil {
+		t.Fatalf("query fail_count after window reset: %v", err)
+	}
+	if count != 1 {
+		t.Errorf("fail_count after window reset = %d, want 1", count)
+	}
+	for i := 1; i <= lockoutMax-2; i++ {
+		got, allowed, err := ReserveLoginAttempt(db, "alice", t1, lockoutDayMs, lockoutMax, lockoutDayMs)
+		if err != nil {
+			t.Fatalf("ReserveLoginAttempt at t1 extra #%d: %v", i, err)
+		}
+		if !allowed {
+			t.Fatalf("ReserveLoginAttempt at t1 extra #%d allowed = false, want true", i)
+		}
+		if got != 0 {
+			t.Fatalf("ReserveLoginAttempt at t1 extra #%d = %d, want 0", i, got)
+		}
+	}
+
+	got, allowed, err = ReserveLoginAttempt(db, "alice", t1, lockoutDayMs, lockoutMax, lockoutDayMs)
+	if err != nil {
+		t.Fatalf("ReserveLoginAttempt fifth at t1: %v", err)
+	}
+	if !allowed {
+		t.Errorf("ReserveLoginAttempt fifth at t1 allowed = false, want true")
+	}
+	if want := t1 + lockoutDayMs; got != want {
+		t.Fatalf("ReserveLoginAttempt fifth at t1 = %d, want %d", got, want)
+	}
+}
+
+func TestLoginLockout_LockedReserveRefused(t *testing.T) {
+	db := openTestDB(t)
+	t0 := int64(1_700_000_000_000)
+
+	for i := 1; i <= lockoutMax; i++ {
+		if _, allowed, err := ReserveLoginAttempt(db, "alice", t0, lockoutDayMs, lockoutMax, lockoutDayMs); err != nil || !allowed {
+			t.Fatalf("ReserveLoginAttempt #%d: allowed=%v err=%v", i, allowed, err)
+		}
+	}
+
+	got, allowed, err := ReserveLoginAttempt(db, "alice", t0+lockoutHourMs, lockoutDayMs, lockoutMax, lockoutDayMs)
+	if err != nil {
+		t.Fatalf("ReserveLoginAttempt while locked: %v", err)
+	}
+	if allowed {
+		t.Errorf("ReserveLoginAttempt while locked allowed = true, want false")
+	}
+	want := t0 + lockoutDayMs
+	if got != want {
+		t.Errorf("ReserveLoginAttempt while locked = %d, want %d", got, want)
+	}
+	until, err := LoginLockedUntil(db, "alice", t0+lockoutHourMs)
+	if err != nil {
+		t.Fatalf("LoginLockedUntil while locked: %v", err)
+	}
+	if until != want {
+		t.Fatalf("LoginLockedUntil while locked = %d, want %d", until, want)
+	}
+	var count int
+	var updatedAt int64
+	if err := db.QueryRow("SELECT fail_count, updated_at FROM login_lockouts WHERE username = 'alice'").Scan(&count, &updatedAt); err != nil {
+		t.Fatalf("query lockout row: %v", err)
+	}
+	if count != lockoutMax {
+		t.Errorf("fail_count while locked = %d, want %d", count, lockoutMax)
+	}
+	if updatedAt != t0 {
+		t.Errorf("updated_at while locked = %d, want %d (row unchanged)", updatedAt, t0)
+	}
+}
+
+func TestLoginLockout_Clear(t *testing.T) {
+	db := openTestDB(t)
+	t0 := int64(1_700_000_000_000)
+
+	for i := 1; i <= lockoutMax; i++ {
+		if _, allowed, err := ReserveLoginAttempt(db, "alice", t0, lockoutDayMs, lockoutMax, lockoutDayMs); err != nil || !allowed {
+			t.Fatalf("ReserveLoginAttempt #%d: allowed=%v err=%v", i, allowed, err)
+		}
+	}
+
+	if err := ClearLoginLockout(db, "alice"); err != nil {
+		t.Fatalf("ClearLoginLockout: %v", err)
+	}
+	until, err := LoginLockedUntil(db, "alice", t0)
+	if err != nil {
+		t.Fatalf("LoginLockedUntil after clear: %v", err)
+	}
+	if until != 0 {
+		t.Fatalf("LoginLockedUntil after clear = %d, want 0", until)
+	}
+	if err := ClearLoginLockout(db, "missing"); err != nil {
+		t.Fatalf("ClearLoginLockout(missing): %v", err)
+	}
+	got, allowed, err := ReserveLoginAttempt(db, "alice", t0, lockoutDayMs, lockoutMax, lockoutDayMs)
+	if err != nil {
+		t.Fatalf("ReserveLoginAttempt after clear: %v", err)
+	}
+	if !allowed {
+		t.Errorf("ReserveLoginAttempt after clear allowed = false, want true")
+	}
+	if got != 0 {
+		t.Errorf("ReserveLoginAttempt after clear = %d, want 0", got)
+	}
+}
+
+func TestLoginLockout_PrunesExpiredRows(t *testing.T) {
+	db := openTestDB(t)
+	t0 := int64(1_700_000_000_000)
+
+	for i := 1; i <= lockoutMax; i++ {
+		if _, allowed, err := ReserveLoginAttempt(db, "old", t0, lockoutDayMs, lockoutMax, lockoutDayMs); err != nil || !allowed {
+			t.Fatalf("ReserveLoginAttempt old #%d: allowed=%v err=%v", i, allowed, err)
+		}
+	}
+
+	if _, allowed, err := ReserveLoginAttempt(db, "new", t0+lockoutDayMs+1, lockoutDayMs, lockoutMax, lockoutDayMs); err != nil || !allowed {
+		t.Fatalf("ReserveLoginAttempt new: allowed=%v err=%v", allowed, err)
+	}
+
+	var n int
+	if err := db.QueryRow("SELECT COUNT(*) FROM login_lockouts WHERE username = 'old'").Scan(&n); err != nil {
+		t.Fatalf("count old rows: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("old row count = %d, want 0 after prune", n)
+	}
+}
+
+func TestLoginLockout_PerKeyIsolation(t *testing.T) {
+	db := openTestDB(t)
+	t0 := int64(1_700_000_000_000)
+
+	for i := 1; i <= lockoutMax; i++ {
+		if _, allowed, err := ReserveLoginAttempt(db, "alice", t0, lockoutDayMs, lockoutMax, lockoutDayMs); err != nil || !allowed {
+			t.Fatalf("ReserveLoginAttempt alice #%d: allowed=%v err=%v", i, allowed, err)
+		}
+	}
+
+	until, err := LoginLockedUntil(db, "alice", t0)
+	if err != nil {
+		t.Fatalf("LoginLockedUntil(alice): %v", err)
+	}
+	if until != t0+lockoutDayMs {
+		t.Fatalf("LoginLockedUntil(alice) = %d, want %d", until, t0+lockoutDayMs)
+	}
+	for _, name := range []string{"bob", "nobody"} {
+		until, err := LoginLockedUntil(db, name, t0)
+		if err != nil {
+			t.Fatalf("LoginLockedUntil(%s): %v", name, err)
+		}
+		if until != 0 {
+			t.Fatalf("LoginLockedUntil(%s) = %d, want 0", name, until)
+		}
+	}
+}
+
+func TestLoginLockout_ConcurrentReserve(t *testing.T) {
+	d, err := Open(filepath.Join(t.TempDir(), "lockout.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { d.Close() })
+
+	const n = 20
+	t0 := int64(1_700_000_000_000)
+	type result struct {
+		until   int64
+		allowed bool
+		err     error
+	}
+	results := make([]result, n)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			until, allowed, err := ReserveLoginAttempt(d, "alice", t0, lockoutDayMs, lockoutMax, lockoutDayMs)
+			results[i] = result{until, allowed, err}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	allowedCount := 0
+	for i, r := range results {
+		if r.err != nil {
+			t.Errorf("reserve #%d err = %v, want nil (no database is locked)", i, r.err)
+			continue
+		}
+		if r.allowed {
+			allowedCount++
+		}
+	}
+	if allowedCount != lockoutMax {
+		t.Errorf("allowed count = %d, want %d", allowedCount, lockoutMax)
+	}
+	if refusedCount := n - allowedCount; refusedCount != n-lockoutMax {
+		t.Errorf("refused count = %d, want %d", refusedCount, n-lockoutMax)
+	}
+
+	var failCount int
+	var lockedUntil int64
+	if err := d.QueryRow("SELECT fail_count, locked_until FROM login_lockouts WHERE username = 'alice'").Scan(&failCount, &lockedUntil); err != nil {
+		t.Fatalf("query alice lockout row: %v", err)
+	}
+	if failCount != lockoutMax {
+		t.Errorf("fail_count = %d, want %d", failCount, lockoutMax)
+	}
+	if want := t0 + lockoutDayMs; lockedUntil != want {
+		t.Errorf("locked_until = %d, want %d", lockedUntil, want)
 	}
 }

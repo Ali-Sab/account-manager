@@ -982,6 +982,113 @@ func DeleteEmailVerificationsByUser(db *sql.DB, username string) error {
 	return err
 }
 
+// ─── Login lockouts ───────────────────────────────────────────────────────────
+
+// LoginLockedUntil returns locked_until (Unix ms) when username is locked at
+// nowMillis, or 0 when it is not locked or has no row. Read-only.
+func LoginLockedUntil(db *sql.DB, username string, nowMillis int64) (int64, error) {
+	var lockedUntil int64
+	err := db.QueryRow("SELECT locked_until FROM login_lockouts WHERE username = ?", username).Scan(&lockedUntil)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if lockedUntil > nowMillis {
+		return lockedUntil, nil
+	}
+	return 0, nil
+}
+
+// ReserveLoginAttempt atomically reserves one password attempt for username.
+// In one BEGIN IMMEDIATE transaction it prunes expired rows, then:
+//   - if the row is locked at nowMillis, it changes nothing and returns
+//     (lockedUntil, false, nil): the caller must not check the password;
+//   - otherwise it increments fail_count (restarting at 1 when fail_count is
+//     0 or updated_at is older than windowMillis, capped at maxFails), sets
+//     locked_until to nowMillis+lockMillis when the count reaches maxFails,
+//     upserts the row and returns (lockedUntil, true, nil).
+// The attempt that reaches maxFails is allowed: its locked_until refuses the
+// next call, so the 5th wrong password gets 401 and the 6th gets 429.
+func ReserveLoginAttempt(db *sql.DB, username string, nowMillis, windowMillis int64, maxFails int, lockMillis int64) (lockedUntil int64, allowed bool, err error) {
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return 0, false, err
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return 0, false, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			conn.ExecContext(ctx, "ROLLBACK") //nolint:errcheck
+		}
+	}()
+
+	if _, err := conn.ExecContext(ctx,
+		"DELETE FROM login_lockouts WHERE locked_until <= ? AND updated_at <= ?",
+		nowMillis, nowMillis-windowMillis); err != nil {
+		return 0, false, err
+	}
+
+	var failCount, lockedUntilRow, updatedAt int64
+	rowErr := conn.QueryRowContext(ctx,
+		"SELECT fail_count, locked_until, updated_at FROM login_lockouts WHERE username = ?",
+		username).Scan(&failCount, &lockedUntilRow, &updatedAt)
+	if rowErr != nil && !errors.Is(rowErr, sql.ErrNoRows) {
+		return 0, false, rowErr
+	}
+	if errors.Is(rowErr, sql.ErrNoRows) {
+		failCount, lockedUntilRow, updatedAt = 0, 0, 0
+	}
+
+	if lockedUntilRow > nowMillis {
+		if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+			return 0, false, err
+		}
+		committed = true
+		return lockedUntilRow, false, nil
+	}
+
+	count := failCount + 1
+	if failCount == 0 || updatedAt <= nowMillis-windowMillis {
+		count = 1
+	}
+	if count > int64(maxFails) {
+		count = int64(maxFails)
+	}
+	lockedUntil = 0
+	if count >= int64(maxFails) {
+		lockedUntil = nowMillis + lockMillis
+	}
+
+	if _, err := conn.ExecContext(ctx, `
+		INSERT INTO login_lockouts (username, fail_count, locked_until, updated_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(username) DO UPDATE SET
+			fail_count = excluded.fail_count,
+			locked_until = excluded.locked_until,
+			updated_at = excluded.updated_at`,
+		username, count, lockedUntil, nowMillis); err != nil {
+		return 0, false, err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return 0, false, err
+	}
+	committed = true
+	return lockedUntil, true, nil
+}
+
+// ClearLoginLockout deletes the lockout row for username (no-op if absent).
+func ClearLoginLockout(db *sql.DB, username string) error {
+	_, err := db.Exec("DELETE FROM login_lockouts WHERE username = ?", username)
+	return err
+}
+
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 func nullStr(s string) sql.NullString {

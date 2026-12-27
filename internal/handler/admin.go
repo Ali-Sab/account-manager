@@ -86,6 +86,7 @@ func (a *App) AdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = db.DeletePasswordResetTokensByUser(a.DB, target)
 	_ = db.DeleteEmailVerificationsByUser(a.DB, target)
+	_ = db.ClearLoginLockout(a.DB, loginLockoutKey(target))
 	jsonOK(w, map[string]bool{"ok": true})
 }
 

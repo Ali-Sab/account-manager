@@ -15,20 +15,14 @@ func Open(dbPath string) (*sql.DB, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0755); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", dbPath)
+	// Per-connection pragmas go in the DSN: a PRAGMA run on *sql.DB reaches
+	// one pooled connection only, so every other connection would get
+	// busy_timeout 0 and fail with "database is locked" instead of waiting.
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)")
 	if err != nil {
 		return nil, err
 	}
 	if _, err := db.Exec("PRAGMA journal_mode = WAL"); err != nil {
-		return nil, err
-	}
-	if _, err := db.Exec("PRAGMA foreign_keys = ON"); err != nil {
-		return nil, err
-	}
-	// Without this, a writer that can't immediately acquire the lock (e.g. two
-	// transactions racing on BEGIN IMMEDIATE) fails instantly with "database
-	// is locked" instead of waiting briefly for the other to commit.
-	if _, err := db.Exec("PRAGMA busy_timeout = 5000"); err != nil {
 		return nil, err
 	}
 	if err := migrate(db); err != nil {
@@ -152,6 +146,15 @@ func migrate(db *sql.DB) error {
 			email      TEXT NOT NULL,
 			expires_at INTEGER NOT NULL,
 			created_at INTEGER NOT NULL
+		);
+
+		-- Failed-password lockout per submitted username (trimmed, case kept).
+		-- Includes unknown usernames so the lockout never reveals an account.
+		CREATE TABLE IF NOT EXISTS login_lockouts (
+			username     TEXT PRIMARY KEY,
+			fail_count   INTEGER NOT NULL DEFAULT 0,
+			locked_until INTEGER NOT NULL DEFAULT 0,
+			updated_at   INTEGER NOT NULL DEFAULT 0
 		);
 	`)
 	if err != nil {

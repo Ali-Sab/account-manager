@@ -122,6 +122,7 @@ Each bucket counts per client address, except the per-account bucket. nginx sets
 - Setup and invite routes: every request counts, in their own bucket.
 - Failed client authentications on `/token` and `/api/mcp-client`.
 - Wrong TOTP, recovery or reset codes, per account, at half of `RATE_LIMIT_MAX` (at least 1). A wrong password does not count here.
+- Failed password logins on `POST /api/auth/login`: locked per account (any trimmed username, including unknown names and names outside the username format; names over 128 bytes are tracked under a sha256 digest key) after 5 failures for 24 hours — `429` with `Retry-After`. Passkey sign-in is not blocked; successful password login, password reset and change-password clear it.
 
 A slot is taken before each code or client-secret check and given back when the check passes, so only failed attempts count.
 
@@ -135,7 +136,7 @@ Expired entries are pruned. At 10000 keys per limiter, new public addresses shar
 
 ## Database (SQLite)
 
-Auth tables only — no game data. Tables: `users`, `refresh_tokens`, `passkey_credentials`, `webauthn_challenges`, `setup_state`, `pending_setup`, `oauth_clients`, `oauth_auth_codes`, `oauth_refresh_tokens`, `pending_invites`, `password_reset_tokens`.
+Auth tables only — no game data. Tables: `users`, `refresh_tokens`, `passkey_credentials`, `webauthn_challenges`, `setup_state`, `pending_setup`, `oauth_clients`, `oauth_auth_codes`, `oauth_refresh_tokens`, `pending_invites`, `password_reset_tokens`, `login_lockouts`.
 
 DB file: `DATA_DIR/account-manager.db` (default: `./data/account-manager.db`).
 
